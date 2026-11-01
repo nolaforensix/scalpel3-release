@@ -94,6 +94,12 @@ typedef enum MboxHeaderKind {
   MBOX_HEADER_TRANSFER_ENCODING
 } MboxHeaderKind;
 
+typedef enum MboxHeaderProbe {
+  MBOX_HEADER_APPEND_DEPENDENT = 0,
+  MBOX_HEADER_STABLE_REJECT,
+  MBOX_HEADER_MATCH
+} MboxHeaderProbe;
+
 typedef struct MboxLine {
   uint64_t start;
   uint64_t content_end;
@@ -172,6 +178,8 @@ typedef struct MboxTrialBuffer {
   uint64_t capacity;
   // Only a warm terminal bridge may defer candidate byte materialization.
   bool prefix_unmaterialized;
+  // Only the disk-wide continuation search benefits from the rejection probe.
+  bool probe_rejections;
 } MboxTrialBuffer;
 
 // Apparent membership for one unchanged terminal prefix, never serialized.
@@ -301,10 +309,18 @@ static inline bool mbox_content_type_is_utf8_text(
     const char *content_type);
 static inline MboxTransferEncoding mbox_transfer_encoding(
     const char *value);
+static inline bool mbox_header_probe_result(
+    bool match, bool stable, MboxHeaderProbe *probe);
+static inline bool mbox_parse_message_header_checked(
+    const uint8_t *data, uint64_t length, uint64_t offset,
+    MboxMessageHeader *header, MboxHeaderProbe *probe);
 static inline bool mbox_parse_message_header(const uint8_t *data,
                                              uint64_t length,
                                              uint64_t offset,
                                              MboxMessageHeader *header);
+static inline bool mbox_message_header_prefix_checked(
+    const uint8_t *data, uint64_t length, uint64_t offset,
+    MboxHeaderProbe *probe);
 static inline bool mbox_message_header_prefix(const uint8_t *data,
                                               uint64_t length,
                                               uint64_t offset);
@@ -340,6 +356,11 @@ static inline __attribute__((always_inline)) MboxParseResult
 mbox_parse_resumable(
     const uint8_t *data, uint64_t length, MboxParseSummary *summary,
     const MboxParseCursor *resume, MboxParseCursor *save);
+static inline __attribute__((always_inline)) MboxParseResult
+mbox_parse_resumable_checked(
+    const uint8_t *data, uint64_t length, MboxParseSummary *summary,
+    const MboxParseCursor *resume, MboxParseCursor *save,
+    bool *append_invariant);
 static inline void mbox_prepare_trial_prefix(
     CarveInfo *candidate, MboxParseCursor *prefix);
 static inline void mbox_trial_buffer_init(
@@ -800,10 +821,22 @@ static inline MboxTransferEncoding mbox_transfer_encoding(
   return MBOX_TRANSFER_UNKNOWN;
 }
 
-static inline bool mbox_parse_message_header(const uint8_t *data,
-                                             uint64_t length,
-                                             uint64_t offset,
-                                             MboxMessageHeader *header) {
+static inline bool mbox_header_probe_result(
+    bool match, bool stable, MboxHeaderProbe *probe) {
+  if (probe) {
+    *probe = match ? MBOX_HEADER_MATCH
+                  : stable ? MBOX_HEADER_STABLE_REJECT
+                           : MBOX_HEADER_APPEND_DEPENDENT;
+  }
+  return match;
+}
+
+static inline bool mbox_parse_message_header_checked(
+    const uint8_t *data, uint64_t length, uint64_t offset,
+    MboxMessageHeader *header, MboxHeaderProbe *probe) {
+  if (probe) {
+    *probe = MBOX_HEADER_APPEND_DEPENDENT;
+  }
   if (!data || !header || offset >= length) {
     return false;
   }
@@ -813,9 +846,11 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
   if (!mbox_line_at(data, length, offset, &line)) {
     return false;
   }
+  // A rejected lookahead is reusable only if every inspected line is interior.
+  bool stable = probe && line.terminated && line.end < length;
   if (mbox_line_starts_with(data, &line, "From ")) {
     if (!line.terminated || line.content_end - line.start < 12) {
-      return false;
+      return mbox_header_probe_result(false, stable, probe);
     }
     header->envelope = true;
     offset = line.end;
@@ -831,8 +866,11 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
     if (!mbox_line_at(data, length, offset, &line)) {
       break;
     }
+    if (probe && (!line.terminated || line.end == length)) {
+      stable = false;
+    }
     if (!mbox_line_bytes_valid(data, &line)) {
-      return false;
+      return mbox_header_probe_result(false, stable, probe);
     }
     if (mbox_line_is_blank(data, &line)) {
       header->body_offset = line.end;
@@ -841,7 +879,7 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
     }
     if (data[line.start] == ' ' || data[line.start] == '\t') {
       if (header->fields == 0) {
-        return false;
+        return mbox_header_probe_result(false, stable, probe);
       }
       if (collecting_content_type) {
         mbox_append_unfolded(content_type, sizeof(content_type), data,
@@ -858,7 +896,7 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
 
     uint64_t name_length = 0;
     if (!mbox_header_name(data, &line, &name_length)) {
-      return false;
+      return mbox_header_probe_result(false, stable, probe);
     }
     header->fields++;
     MboxHeaderKind kind = mbox_header_kind(data + line.start, name_length);
@@ -892,7 +930,7 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
       || header->recognized_fields < MBOX_RECOGNIZED_FIELDS_MIN
       || !header->has_address || !header->has_routing_or_date
       || (!header->envelope && !header->has_subject_or_content)) {
-    return false;
+    return mbox_header_probe_result(false, stable && saw_blank, probe);
   }
   header->multipart = mbox_ascii_contains_case(content_type, "multipart/");
   header->utf8_text = mbox_content_type_is_utf8_text(content_type);
@@ -900,14 +938,24 @@ static inline bool mbox_parse_message_header(const uint8_t *data,
   if (header->multipart
       && !mbox_extract_boundary(content_type, header->boundary,
                                 sizeof(header->boundary))) {
-    return false;
+    return mbox_header_probe_result(false, stable, probe);
   }
-  return true;
+  return mbox_header_probe_result(true, stable, probe);
 }
 
-static inline bool mbox_message_header_prefix(const uint8_t *data,
-                                              uint64_t length,
-                                              uint64_t offset) {
+static inline bool mbox_parse_message_header(const uint8_t *data,
+                                             uint64_t length,
+                                             uint64_t offset,
+                                             MboxMessageHeader *header) {
+  return mbox_parse_message_header_checked(data, length, offset, header, NULL);
+}
+
+static inline bool mbox_message_header_prefix_checked(
+    const uint8_t *data, uint64_t length, uint64_t offset,
+    MboxHeaderProbe *probe) {
+  if (probe) {
+    *probe = MBOX_HEADER_APPEND_DEPENDENT;
+  }
   if (!data || offset >= length) {
     return false;
   }
@@ -917,14 +965,16 @@ static inline bool mbox_message_header_prefix(const uint8_t *data,
   if (!mbox_line_at(data, length, offset, &line)) {
     return false;
   }
+  bool stable = probe && line.terminated && line.end < length;
+  bool stopped = false;
   if (mbox_line_starts_with(data, &line, "From ")) {
     if (!line.terminated || line.content_end - line.start < 12) {
-      return false;
+      return mbox_header_probe_result(false, stable, probe);
     }
     offset = line.end;
   }
   else if (!mbox_line_starts_with(data, &line, "Return-Path:")) {
-    return false;
+    return mbox_header_probe_result(false, stable, probe);
   }
 
   uint32_t fields = 0;
@@ -933,15 +983,20 @@ static inline bool mbox_message_header_prefix(const uint8_t *data,
   bool has_routing_or_date = false;
 
   while (offset < length && mbox_line_at(data, length, offset, &line)) {
+    if (probe && (!line.terminated || line.end == length)) {
+      stable = false;
+    }
     if (!mbox_line_bytes_valid(data, &line)) {
+      stopped = true;
       break;
     }
     if (mbox_line_is_blank(data, &line)) {
+      stopped = true;
       break;
     }
     if (data[line.start] == ' ' || data[line.start] == '\t') {
       if (fields == 0) {
-        return false;
+        return mbox_header_probe_result(false, stable, probe);
       }
       offset = line.end;
       continue;
@@ -950,6 +1005,7 @@ static inline bool mbox_message_header_prefix(const uint8_t *data,
     uint64_t name_length = 0;
 
     if (!mbox_header_name(data, &line, &name_length)) {
+      stopped = true;
       break;
     }
     fields++;
@@ -968,9 +1024,16 @@ static inline bool mbox_message_header_prefix(const uint8_t *data,
 
   // Three recognized routing fields are sufficient to reject an embedded
   // truncated message header even when the next physical block is absent.
-  return fields >= MBOX_RECOGNIZED_FIELDS_MIN
-         && recognized >= MBOX_RECOGNIZED_FIELDS_MIN
-         && has_address && has_routing_or_date;
+  bool match = fields >= MBOX_RECOGNIZED_FIELDS_MIN
+               && recognized >= MBOX_RECOGNIZED_FIELDS_MIN
+               && has_address && has_routing_or_date;
+  return mbox_header_probe_result(match, stable && stopped, probe);
+}
+
+static inline bool mbox_message_header_prefix(const uint8_t *data,
+                                              uint64_t length,
+                                              uint64_t offset) {
+  return mbox_message_header_prefix_checked(data, length, offset, NULL);
 }
 
 static inline bool mbox_parse_part_header(const uint8_t *data,
@@ -1298,12 +1361,20 @@ static inline uint64_t mbox_consume_blank_lines(const uint8_t *data,
 
 // resume requires the same prefix bytes used to build it. save records a point
 // before any lookahead whose result could change when more bytes are appended.
+// append_invariant is set only for a partial result whose entire summary is
+// unchanged by appending bytes. False means unproven, not necessarily variable.
 // Inlining lets callers discard the unused save or resume path.
 static inline __attribute__((always_inline)) MboxParseResult
-mbox_parse_resumable(
+mbox_parse_resumable_checked(
     const uint8_t *data, uint64_t length, MboxParseSummary *summary,
-    const MboxParseCursor *resume, MboxParseCursor *save) {
+    const MboxParseCursor *resume, MboxParseCursor *save,
+    bool *append_invariant) {
   MboxParseSummary local = {0};
+  bool prefix_fixed = append_invariant != NULL;
+
+  if (append_invariant) {
+    *append_invariant = false;
+  }
 
   if (!summary) {
     summary = &local;
@@ -1434,19 +1505,30 @@ mbox_parse_resumable(
       }
       if (!line.terminated || line.end == length) {
         save = NULL;
+        prefix_fixed = false;
       }
 
       if (summary->envelope_stream
           && mbox_line_starts_with(data, &line, "From ")) {
         MboxMessageHeader next_header;
-        bool complete_header = mbox_parse_message_header(
-            data, length, line.start, &next_header);
+        MboxHeaderProbe header_probe = MBOX_HEADER_APPEND_DEPENDENT;
+        MboxHeaderProbe prefix_probe = MBOX_HEADER_APPEND_DEPENDENT;
+        bool complete_header = mbox_parse_message_header_checked(
+            data, length, line.start, &next_header,
+            (save || prefix_fixed) ? &header_probe : NULL);
+        bool header_prefix = false;
         if (!complete_header) {
-          save = NULL;
+          header_prefix = mbox_message_header_prefix_checked(
+              data, length, line.start,
+              (save || prefix_fixed) ? &prefix_probe : NULL);
+          if (header_probe != MBOX_HEADER_STABLE_REJECT
+              || prefix_probe != MBOX_HEADER_STABLE_REJECT) {
+            save = NULL;
+            prefix_fixed = false;
+          }
         }
 
-        if (complete_header
-            || mbox_message_header_prefix(data, length, line.start)) {
+        if (complete_header || header_prefix) {
           if (!complete_header && header.multipart && !closed_boundary) {
             summary->parsed_extent = message_extent;
             summary->failure_offset = line.start;
@@ -1461,11 +1543,21 @@ mbox_parse_resumable(
       else if (!summary->envelope_stream
                && mbox_line_starts_with(data, &line, "Return-Path:")) {
         MboxMessageHeader embedded_header;
-        save = NULL;
+        MboxHeaderProbe header_probe = MBOX_HEADER_APPEND_DEPENDENT;
+        MboxHeaderProbe prefix_probe = MBOX_HEADER_APPEND_DEPENDENT;
+        bool complete_header = mbox_parse_message_header_checked(
+            data, length, line.start, &embedded_header,
+            (save || prefix_fixed) ? &header_probe : NULL);
+        bool header_prefix = !complete_header && mbox_message_header_prefix_checked(
+            data, length, line.start,
+            (save || prefix_fixed) ? &prefix_probe : NULL);
+        if (header_probe != MBOX_HEADER_STABLE_REJECT
+            || prefix_probe != MBOX_HEADER_STABLE_REJECT) {
+          save = NULL;
+          prefix_fixed = false;
+        }
 
-        if (mbox_parse_message_header(data, length, line.start,
-                                      &embedded_header)
-            || mbox_message_header_prefix(data, length, line.start)) {
+        if (complete_header || header_prefix) {
           summary->parsed_extent = message_extent;
           summary->failure_offset = line.start;
           return MBOX_PARSE_PARTIAL;
@@ -1485,6 +1577,7 @@ mbox_parse_resumable(
                                      "Return-Path:");
         if (possible_header) {
           save = NULL;
+          prefix_fixed = false;
         }
 
         if (possible_header
@@ -1532,6 +1625,7 @@ mbox_parse_resumable(
               if (!mbox_line_at(data, length, terminal_extent, &after)
                   || mbox_line_is_blank(data, &after)) {
                 save = NULL;
+                prefix_fixed = false;
               }
               summary->terminal_observed = true;
               summary->complete_extent = terminal_extent;
@@ -1580,6 +1674,9 @@ mbox_parse_resumable(
               (void)ancestor_closing;
               summary->parsed_extent = message_extent;
               summary->failure_offset = line.start;
+              if (append_invariant) {
+                *append_invariant = prefix_fixed;
+              }
               return MBOX_PARSE_PARTIAL;
             }
           }
@@ -1615,6 +1712,7 @@ mbox_parse_resumable(
               continue;
             }
             save = NULL;
+            prefix_fixed = false;
           }
           else if (epilogue_boundary[0] != 0
                    && strcmp(generic_boundary, epilogue_boundary) == 0) {
@@ -1624,6 +1722,7 @@ mbox_parse_resumable(
             if (!mbox_line_at(data, length, terminal_extent, &after)
                 || mbox_line_is_blank(data, &after)) {
               save = NULL;
+              prefix_fixed = false;
             }
             transfer_encoding = MBOX_TRANSFER_UNSPECIFIED;
             utf8_text = false;
@@ -1653,6 +1752,9 @@ mbox_parse_resumable(
           summary->complete_extent = terminal_extent;
           return MBOX_PARSE_COMPLETE;
         }
+        if (append_invariant) {
+          *append_invariant = prefix_fixed;
+        }
         return MBOX_PARSE_PARTIAL;
       }
       if (!structural_line
@@ -1670,6 +1772,9 @@ mbox_parse_resumable(
           summary->complete_extent = terminal_extent;
           return MBOX_PARSE_COMPLETE;
         }
+        if (append_invariant) {
+          *append_invariant = prefix_fixed;
+        }
         return MBOX_PARSE_PARTIAL;
       }
       if (!structural_line
@@ -1681,6 +1786,9 @@ mbox_parse_resumable(
           if (encoded_symbols == base64_line_width) {
             summary->parsed_extent = base64_wrap_mismatch_offset;
             summary->failure_offset = base64_wrap_mismatch_offset;
+            if (append_invariant) {
+              *append_invariant = prefix_fixed;
+            }
             return MBOX_PARSE_PARTIAL;
           }
           if (encoded_symbols == base64_transition_width) {
@@ -1753,6 +1861,13 @@ mbox_parse_resumable(
   }
 
   return summary->messages == 0 ? MBOX_PARSE_INVALID : MBOX_PARSE_PARTIAL;
+}
+
+static inline __attribute__((always_inline)) MboxParseResult
+mbox_parse_resumable(
+    const uint8_t *data, uint64_t length, MboxParseSummary *summary,
+    const MboxParseCursor *resume, MboxParseCursor *save) {
+  return mbox_parse_resumable_checked(data, length, summary, resume, save, NULL);
 }
 
 static inline MboxParseResult mbox_parse(const uint8_t *data,
@@ -2180,6 +2295,33 @@ static inline uint64_t mbox_trial_run_buffered(
   uint64_t committed_blocks = blockvector_get_num_blocks(blockvector);
   uint64_t committed_length = committed_blocks
                               * (uint64_t)scalpel_state.blocksize;
+
+  // A terminated invalid line can prove that a longer continuation cannot
+  // advance this prefix. Any append-dependent lookahead disables the proof.
+  if (maximum_blocks > 1 && trial && trial->data && trial->probe_rejections
+      && trial->owner == blockvector && trial->blocks == committed_blocks
+      && !trial->prefix_unmaterialized
+      && committed_blocks < trial->capacity / scalpel_state.blocksize
+      && maximum_blocks <= trial->capacity / scalpel_state.blocksize
+                               - committed_blocks
+      && mbox_available_run_indexed(candidate, first_actual, 1, trial) == 1
+      && mbox_trial_buffer_append(trial, candidate, first_actual, 1)) {
+    bool append_invariant = false;
+    MboxParseSummary probe;
+    MboxParseResult result = mbox_parse_resumable_checked(
+        trial->data, committed_length + scalpel_state.blocksize,
+        &probe, prefix, NULL, &append_invariant);
+    if (append_invariant && result == MBOX_PARSE_PARTIAL
+        && probe.parsed_extent <= committed_length
+        && probe.complete_extent <= committed_length
+        && probe.failure_offset <= committed_length) {
+      if (base64_wrap_transitions) {
+        *base64_wrap_transitions = probe.base64_wrap_transitions;
+      }
+      blockvector_set_data_length(blockvector, committed_length);
+      return 0;
+    }
+  }
   uint64_t run_blocks = mbox_available_run_indexed(candidate, first_actual,
                                                    maximum_blocks, trial);
 
@@ -2901,6 +3043,7 @@ static inline MboxRunSearchResult mbox_find_continuation_run(
   if (!state->done) {
     mbox_prepare_trial_prefix(*candidate, &prefix);
     mbox_trial_buffer_init(&trial, *candidate, MBOX_REASSEMBLY_TRIAL_BLOCKS);
+    trial.probe_rejections = true;
   }
 
   while (!state->done) {

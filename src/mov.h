@@ -45,6 +45,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+#ifdef HAVE_LIBFAAD
+#include <neaacdec.h>
+#endif
 
 #define ISOBMFF_FOURCC(a, b, c, d)                                           \
   (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16)           \
@@ -124,6 +127,12 @@ typedef struct IsoBmffAlacConfig {
   bool valid;
 } IsoBmffAlacConfig;
 
+typedef enum IsoBmffAacResult {
+  ISOBMFF_AAC_INVALID = 0,
+  ISOBMFF_AAC_VALID = 1,
+  ISOBMFF_AAC_UNSUPPORTED = 2
+} IsoBmffAacResult;
+
 typedef struct IsoBmffBitReader {
   const uint8_t *data;
   uint64_t length;
@@ -145,6 +154,12 @@ typedef struct IsoBmffTrack {
   uint32_t default_sample_size;
   uint8_t nal_length_size;
   IsoBmffAlacConfig alac;
+  uint8_t aac_config[2];
+  uint32_t aac_sample_rate;
+  uint8_t aac_channels;
+  bool aac_supported;
+  void *aac_decoder;
+  uint64_t aac_frames;
   bool saw_track_header;
   bool saw_media_header;
   bool saw_handler;
@@ -316,6 +331,12 @@ typedef struct IsoBmffFooterContext {
   int64_t prefix_delta;
   int64_t suffix_delta;
   bool metadata_repair;
+  // A failed full-image anchor-pair scan is reusable only in this local context.
+  bool middle_rejection_valid;
+  uint64_t rejected_seed;
+  uint64_t rejected_corroborator;
+  int64_t rejected_prefix_delta;
+  int64_t rejected_suffix_delta;
 } IsoBmffFooterContext;
 
 static inline char *mov_header_discovery(
@@ -363,6 +384,11 @@ static inline uint64_t isobmff_next_footer(
     const SearchSpec *spec, IsoBmffCarveState *state);
 static inline void isobmff_advance_middle_cursor(
     IsoBmffCarveState *state, uint64_t next_second);
+static inline bool isobmff_middle_rejection_known(
+    const IsoBmffFooterContext *context, uint64_t seed,
+    uint64_t corroborator);
+static inline void isobmff_remember_middle_rejection(
+    IsoBmffFooterContext *context, uint64_t seed, uint64_t corroborator);
 static inline void isobmff_tga_sample_memo_clear(
     IsoBmffTgaSampleMemo *memo);
 static inline bool isobmff_trial_sample_content_valid(
@@ -577,6 +603,11 @@ static inline void isobmff_free_track(IsoBmffTrack *track) {
   free(track->chunk_offsets);
   free(track->sample_sizes);
   free(track->sample_to_chunk);
+#ifdef HAVE_LIBFAAD
+  if (track->aac_decoder) {
+    NeAACDecClose(track->aac_decoder);
+  }
+#endif
   memset(track, 0, sizeof(*track));
 }
 
@@ -638,6 +669,273 @@ static inline bool isobmff_parse_alac_config(
 }
 
 
+static inline bool isobmff_aac_descriptor(const uint8_t *data, uint64_t end,
+    uint64_t *position, uint8_t *tag, uint64_t *payload, uint64_t *limit);
+static inline bool isobmff_parse_aac_esds(const uint8_t *data,
+    const IsoBmffBox *box, IsoBmffTrack *track);
+static inline bool isobmff_parse_aac_children(const uint8_t *data,
+    uint64_t position, uint64_t end, uint32_t depth, IsoBmffTrack *track,
+    bool *found);
+static inline bool isobmff_parse_aac_entry(const uint8_t *data,
+    const IsoBmffBox *sample, IsoBmffTrack *track);
+static inline bool isobmff_aac_open(IsoBmffTrack *track);
+static inline IsoBmffAacResult isobmff_aac_sample_valid(IsoBmffTrack *track,
+    const uint8_t *data, uint64_t length);
+
+// MPEG-4 descriptor lengths use at most four base-128 bytes.
+static inline bool isobmff_aac_descriptor(const uint8_t *data, uint64_t end,
+    uint64_t *position, uint8_t *tag, uint64_t *payload, uint64_t *limit) {
+
+  if (*position >= end) {
+    return false;
+  }
+  *tag = data[(*position)++];
+  uint32_t size = 0;
+  for (uint32_t index = 0; index < 4 && *position < end; index++) {
+    uint8_t byte = data[(*position)++];
+    size = (size << 7) | (byte & 127U);
+    if (!(byte & 128U)) {
+      if (size > end - *position) {
+        return false;
+      }
+      *payload = *position;
+      *limit = *position + size;
+      *position = *limit;
+      return true;
+    }
+  }
+  return false;
+}
+
+
+// Read bounded ES/decoder descriptors, never scan arbitrary payload for tags.
+static inline bool isobmff_parse_aac_esds(const uint8_t *data,
+    const IsoBmffBox *box, IsoBmffTrack *track) {
+
+  uint64_t position = box->offset + box->header_size;
+  uint64_t end = box->offset + box->size;
+  uint64_t payload, limit;
+  uint8_t tag;
+  if (end - position < 4 || isobmff_read_be32(data + position) != 0) {
+    return false;
+  }
+  position += 4;
+  if (!isobmff_aac_descriptor(data, end, &position, &tag, &payload, &limit)
+      || tag != 3 || position != end || limit - payload < 3) {
+    return false;
+  }
+  uint8_t flags = data[payload + 2];
+  position = payload + 3;
+  end = limit;
+  if (flags & 128U) {
+    if (end - position < 2) {
+      return false;
+    }
+    position += 2;
+  }
+  if (flags & 64U) {
+    if (position == end) {
+      return false;
+    }
+    uint8_t size = data[position++];
+    if (size > end - position) {
+      return false;
+    }
+    position += size;
+  }
+  if (flags & 32U) {
+    if (end - position < 2) {
+      return false;
+    }
+    position += 2;
+  }
+  bool saw_decoder = false;
+  while (position < end) {
+    if (!isobmff_aac_descriptor(data, end, &position, &tag, &payload, &limit)) {
+      return false;
+    }
+    if (tag != 4) {
+      continue;
+    }
+    if (saw_decoder || limit - payload < 13) {
+      return false;
+    }
+    saw_decoder = true;
+    bool aac = data[payload] == 0x40 && (data[payload + 1] >> 2) == 5
+        && (data[payload + 1] & 1U);
+    uint64_t nested = payload + 13;
+    bool saw_config = false;
+    while (nested < limit) {
+      uint64_t config, config_end;
+      if (!isobmff_aac_descriptor(data, limit, &nested, &tag, &config, &config_end)) {
+        return false;
+      }
+      if (tag != 5) {
+        continue;
+      }
+      if (saw_config) {
+        return false;
+      }
+      saw_config = true;
+      // Initially qualify only plain 1024-sample AAC-LC mono/stereo.
+      // Other profiles retain the previous conservative acceptance policy.
+      if (aac && config_end - config == 2) {
+        uint8_t object = data[config] >> 3;
+        uint8_t rate = ((data[config] & 7U) << 1) | (data[config + 1] >> 7);
+        uint8_t channels = (data[config + 1] >> 3) & 15U;
+        static const uint32_t rates[] = {
+          96000, 88200, 64000, 48000, 44100, 32000, 24000,
+          22050, 16000, 12000, 11025, 8000, 7350
+        };
+        if (object == 2 && rate < sizeof(rates) / sizeof(rates[0])
+            && (channels == 1 || channels == 2) && !(data[config + 1] & 7U)) {
+          memcpy(track->aac_config, data + config, 2);
+          track->aac_sample_rate = rates[rate];
+          track->aac_channels = channels;
+#ifdef HAVE_LIBFAAD
+          track->aac_supported = true;
+#endif
+        }
+      }
+    }
+  }
+  return saw_decoder;
+}
+
+
+// QuickTime can wrap esds in a wave box; other children remain opaque.
+static inline bool isobmff_parse_aac_children(const uint8_t *data,
+    uint64_t position, uint64_t end, uint32_t depth, IsoBmffTrack *track,
+    bool *found) {
+
+  if (depth > 4) {
+    return false;
+  }
+  while (position < end) {
+    IsoBmffBox box;
+    if (!isobmff_box_at(data, end, position, &box)
+        || !isobmff_box_fits(&box, end) || box.extends_to_end) {
+      return false;
+    }
+    if (box.type == ISOBMFF_FOURCC('e', 's', 'd', 's')) {
+      if (*found || !isobmff_parse_aac_esds(data, &box, track)) {
+        return false;
+      }
+      *found = true;
+    }
+    else if (box.type == ISOBMFF_FOURCC('w', 'a', 'v', 'e')) {
+      if (!isobmff_parse_aac_children(data, position + box.header_size,
+              position + box.size, depth + 1, track, found)) {
+        return false;
+      }
+    }
+    position += box.size;
+  }
+  return true;
+}
+
+
+static inline bool isobmff_parse_aac_entry(const uint8_t *data,
+    const IsoBmffBox *sample, IsoBmffTrack *track) {
+
+  uint64_t start = sample->offset + sample->header_size;
+  uint64_t end = sample->offset + sample->size;
+  if (end - start < 28) {
+    return false;
+  }
+  uint16_t version = ((uint16_t)data[start + 8] << 8) | data[start + 9];
+  uint32_t header = version == 0 ? 28 : version == 1 ? 44 : 0;
+  if (!header) {
+    return true;
+  }
+  if (end - start < header) {
+    return false;
+  }
+  bool found = false;
+  return isobmff_parse_aac_children(data, start + header, end, 0, track, &found);
+}
+
+
+// Decoder ownership is local to a parsed layout, never serialized or shared.
+static inline bool isobmff_aac_open(IsoBmffTrack *track) {
+
+#ifdef HAVE_LIBFAAD
+  if (track->aac_decoder) {
+    NeAACDecClose(track->aac_decoder);
+  }
+  track->aac_frames = 0;
+  track->aac_decoder = NeAACDecOpen();
+  check_memory_allocation(track->aac_decoder, __LINE__, __FILE__, "AAC decoder");
+  NeAACDecConfigurationPtr config = NeAACDecGetCurrentConfiguration(track->aac_decoder);
+  config->outputFormat = FAAD_FMT_FLOAT;
+  config->downMatrix = 0;
+  config->dontUpSampleImplicitSBR = 1;
+  if (!NeAACDecSetConfiguration(track->aac_decoder, config)) {
+    return false;
+  }
+  unsigned long rate = 0;
+  uint8_t channels = 0;
+  return NeAACDecInit2(track->aac_decoder, track->aac_config, 2, &rate, &channels) == 0
+      // FAAD's config parser reports implicit SBR before the decoder's
+      // dontUpSampleImplicitSBR setting takes effect. Check decoded rate below.
+      && (rate == track->aac_sample_rate
+          || (track->aac_sample_rate <= 24000 && rate == 2U * track->aac_sample_rate))
+      && channels == track->aac_channels;
+#else
+  (void)track;
+  return false;
+#endif
+}
+
+
+static inline IsoBmffAacResult isobmff_aac_sample_valid(IsoBmffTrack *track,
+    const uint8_t *data, uint64_t length) {
+
+#ifdef HAVE_LIBFAAD
+  if (!track->aac_decoder || length == 0 || length > 65536) {
+    return ISOBMFF_AAC_INVALID;
+  }
+  NeAACDecFrameInfo info = {0};
+  void *decoded = NeAACDecDecode(track->aac_decoder, &info,
+      (unsigned char *)data, (unsigned long)length);
+  bool first = track->aac_frames++ == 0;
+  // FAAD reports gain control as unimplemented. That is not a successful
+  // validation, but neither does it establish corruption of the sample.
+  if (info.error == 1) {
+    return ISOBMFF_AAC_UNSUPPORTED;
+  }
+  if (!decoded || info.error != 0 || info.bytesconsumed == 0
+      || info.bytesconsumed > length
+      || info.header_type != RAW) {
+    return ISOBMFF_AAC_INVALID;
+  }
+  // HE-AAC may signal extensions inside a nominal LC stream. Do not turn
+  // a successfully decoded, unqualified profile into a corruption verdict.
+  if (info.object_type != LC || info.sbr != NO_SBR || info.ps) {
+    return ISOBMFF_AAC_UNSUPPORTED;
+  }
+  bool valid = info.channels == track->aac_channels
+      && info.samplerate == track->aac_sample_rate
+      && (info.samples == 1024U * track->aac_channels || (first && info.samples == 0));
+  if (!valid) {
+    return ISOBMFF_AAC_INVALID;
+  }
+  // Some encoders leave a zero byte outside the decoded frame. Do not
+  // claim it is checked content, but distinguish it from arbitrary tails.
+  if (info.bytesconsumed != length) {
+    return length - info.bytesconsumed == 1 && data[length - 1] == 0
+        ? ISOBMFF_AAC_UNSUPPORTED : ISOBMFF_AAC_INVALID;
+  }
+  return ISOBMFF_AAC_VALID;
+#else
+  (void)track;
+  (void)data;
+  (void)length;
+  return ISOBMFF_AAC_UNSUPPORTED;
+#endif
+}
+
+
 static inline bool isobmff_parse_stsd(const uint8_t *data,
                                       const IsoBmffBox *box,
                                       IsoBmffTrack *track) {
@@ -664,6 +962,11 @@ static inline bool isobmff_parse_stsd(const uint8_t *data,
     if (entry == 0) {
       track->codec = sample.type;
       track->nal_length_size = 4;
+
+      if (sample.type == ISOBMFF_FOURCC('m', 'p', '4', 'a')
+          && entries == 1 && !isobmff_parse_aac_entry(data, &sample, track)) {
+        return false;
+      }
 
       uint64_t scan = position + sample.header_size;
       uint64_t sample_end = position + sample.size;
@@ -1873,6 +2176,7 @@ static inline bool isobmff_pgvv_anchor_valid(const uint8_t *data,
 static inline bool isobmff_sample_strong(const IsoBmffTrack *track) {
 
   return track && (track->codec == ISOBMFF_FOURCC('m', 'p', '4', 'v')
+      || (track->codec == ISOBMFF_FOURCC('m', 'p', '4', 'a') && track->aac_supported)
       || track->codec == ISOBMFF_FOURCC('a', 'v', 'c', '1')
       || track->codec == ISOBMFF_FOURCC('a', 'v', 'c', '3')
       || track->codec == ISOBMFF_FOURCC('h', 'v', 'c', '1')
@@ -1894,7 +2198,8 @@ static inline bool isobmff_sample_strong(const IsoBmffTrack *track) {
 
 static inline bool isobmff_sample_anchorable(const IsoBmffTrack *track) {
 
-  return isobmff_sample_strong(track)
+  return (isobmff_sample_strong(track)
+          && track->codec != ISOBMFF_FOURCC('m', 'p', '4', 'a'))
       || (track && (track->codec == ISOBMFF_FOURCC('a', 'l', 'a', 'c')
                     || track->codec
                            == ISOBMFF_FOURCC('P', 'G', 'V', 'V')));
@@ -2211,6 +2516,12 @@ static inline bool isobmff_validate_track_samples_with_memo(
   uint64_t sample = 0;
   bool strong = isobmff_sample_strong(track);
 
+  bool aac = track->codec == ISOBMFF_FOURCC('m', 'p', '4', 'a')
+      && track->aac_supported;
+  if (aac && !isobmff_aac_open(track)) {
+    return false;
+  }
+
   for (uint64_t chunk = 0; chunk < track->chunk_count; chunk++) {
     uint64_t position = track->chunk_offsets[chunk];
     uint32_t samples = isobmff_samples_per_chunk(track, chunk);
@@ -2231,9 +2542,20 @@ static inline bool isobmff_validate_track_samples_with_memo(
       if (strong) {
         track->strong_samples++;
         layout->strong_samples++;
-        if (!isobmff_trial_sample_content_valid(
+        IsoBmffAacResult audio = aac
+            ? isobmff_aac_sample_valid(track, data + position, sample_size)
+            : ISOBMFF_AAC_VALID;
+        bool valid = aac ? audio == ISOBMFF_AAC_VALID
+            : isobmff_trial_sample_content_valid(
                 track, data + position, sample_size, track_index, position,
-                require_valid_samples ? memo : NULL)) {
+                require_valid_samples ? memo : NULL);
+        if (aac && audio == ISOBMFF_AAC_UNSUPPORTED) {
+          layout->strong_samples--;
+          track->strong_samples--;
+          track->aac_supported = false;
+          // Keep checking subsequent frames and retain all known failures.
+        }
+        else if (!valid) {
           track->invalid_strong_samples++;
           layout->invalid_strong_samples++;
           if (require_valid_samples) {
@@ -5229,6 +5551,31 @@ static inline bool isobmff_middle_delta(
 }
 
 
+// The anchor array and image view remain fixed within this disposable context.
+static inline bool isobmff_middle_rejection_known(
+    const IsoBmffFooterContext *context, uint64_t seed,
+    uint64_t corroborator) {
+
+  return context->middle_rejection_valid
+      && context->rejected_seed == seed
+      && context->rejected_corroborator == corroborator
+      && context->rejected_prefix_delta == context->prefix_delta
+      && context->rejected_suffix_delta == context->suffix_delta;
+}
+
+
+// Remember only a completed scan with no eligible anchor-pair placement.
+static inline void isobmff_remember_middle_rejection(
+    IsoBmffFooterContext *context, uint64_t seed, uint64_t corroborator) {
+
+  context->rejected_seed = seed;
+  context->rejected_corroborator = corroborator;
+  context->rejected_prefix_delta = context->prefix_delta;
+  context->rejected_suffix_delta = context->suffix_delta;
+  context->middle_rejection_valid = true;
+}
+
+
 static inline uint64_t isobmff_middle_score(
     const IsoBmffFooterContext *context, const IsoBmffCarveState *state,
     int64_t delta) {
@@ -6477,6 +6824,18 @@ static inline void isobmff_reassembly(
       uint64_t image_blocks = CEILDIV(
           filemirror_filesize(scalpel_state.filemirror),
           scalpel_state.blocksize);
+      bool full_scan = state->middle_actual_cursor == 0
+          && state->best_middle_score == 0;
+      if (full_scan && isobmff_middle_rejection_known(
+              &context, seed_index, corroborator_index)) {
+        state->middle_actual_cursor = image_blocks;
+        if (isobmff_reassembly_stop_requested(
+                work, candidate, state, uuidp, uuidc)) {
+          isobmff_footer_context_clear(&context);
+          isobmff_free_carve_state((void **)&state);
+          return;
+        }
+      }
       while (state->middle_actual_cursor < image_blocks) {
         uint64_t actual = state->middle_actual_cursor++;
         int64_t delta = 0;
@@ -6496,6 +6855,13 @@ static inline void isobmff_reassembly(
         }
       }
       if (state->best_middle_score == 0) {
+        // Any eligible delta includes its seed in the scored interval, so a
+        // zero score after a fresh complete scan proves this pair has no match.
+        // Context teardown on every checkpoint invalidates the cached result.
+        if (full_scan) {
+          isobmff_remember_middle_rejection(
+              &context, seed_index, corroborator_index);
+        }
         if (!isobmff_finish_middle_attempt(&context, state)) {
           isobmff_footer_context_clear(&context);
           context_ready = false;

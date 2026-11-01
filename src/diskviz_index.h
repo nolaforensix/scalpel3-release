@@ -35,7 +35,7 @@
 
 #define DISKVIZ_MAX_SEGMENTS_PER_FILE 12
 
-typedef enum { BTYPE_FILE, BTYPE_HEADER, BTYPE_ZERO, BTYPE_RANDOM } BlockType;
+typedef enum { BTYPE_FILE, BTYPE_HEADER, BTYPE_ZERO, BTYPE_RANDOM, BTYPE_UNMAPPED } BlockType;
 
 typedef struct {
   BlockType type;

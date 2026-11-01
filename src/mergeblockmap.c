@@ -44,7 +44,7 @@
 
 #define SCALPEL3_EXTERNAL 1
 #include "blockmap.h"
-//#include "scalpel.h"
+#include "scalpel.h"
 #include "scalpelv.h"
 #include <inttypes.h>
 #include <pthread.h>
@@ -55,6 +55,38 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+static void mergeblockmap_logo(void);
+
+
+// display the merge logo only when a wide enough terminal is available.
+//
+static void mergeblockmap_logo(void) {
+
+  static const char *logo[] = {
+      "888b     d888                                    888888b.   888                   888      888b     d888",
+      "8888b   d8888                                    888  \"88b  888                   888      8888b   d8888",
+      "88888b.d88888                                    888  .88P  888                   888      88888b.d88888",
+      "888Y88888P888  .d88b.  888d888  .d88b.   .d88b.  8888888K.  888  .d88b.   .d8888b 888  888 888Y88888P888  8888b.  88888b.",
+      "888 Y888P 888 d8P  Y8b 888P\"   d88P\"88b d8P  Y8b 888  \"Y88b 888 d88\"\"88b d88P\"    888 .88P 888 Y888P 888     \"88b 888 \"88b",
+      "888  Y8P  888 88888888 888     888  888 88888888 888    888 888 888  888 888      888888K  888  Y8P  888 .d888888 888  888",
+      "888   \"   888 Y8b.     888     Y88b 888 Y8b.     888   d88P 888 Y88..88P Y88b.    888 \"88b 888   \"   888 888  888 888 d88P",
+      "888       888  \"Y8888  888      \"Y88888  \"Y8888  8888888P\"  888  \"Y88P\"   \"Y8888P 888  888 888       888 \"Y888888 88888P\"",
+      "                                    888                                                                           888",
+      "                               Y8b d88P                                                                           888",
+      "                                \"Y88P\"                                                                            888"};
+
+  if (! isatty(STDOUT_FILENO) || get_terminal_width() < 129) {
+    return;
+  }
+
+  fprintf(stdout, "\n\n%s ..............................................................................................................................\n.%126s.\n", BLACK, "");
+  for (size_t i = 0; i < sizeof(logo) / sizeof(logo[0]); i++) {
+    fprintf(stdout, "%s.  %s%s%-122s%s  .\n", BLACK, BOLD, LOGOP, logo[i], BLACK);
+  }
+  fprintf(stdout, ".%126s.\n ..............................................................................................................................\n\n", "");
+  fflush(stdout);
+}
 
 // Copy every set bit from source bitmap to destination bitmap,
 // for block indices start_block..end_block (inclusive).
@@ -145,6 +177,12 @@ static uint64_t **check_overlap(uint64_t *input[], int n, int *returnSize) {
 
 
 int main(int argc, char **argv) {
+
+#if DISABLE_COLOR > 0
+  DISABLE_ALL_COLOR;
+#endif
+
+  mergeblockmap_logo();
 
   //Checks for correct usage
   if (argc < 4) {

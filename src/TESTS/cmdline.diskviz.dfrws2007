@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+DATA_DIR="${SCALPEL3_DATA:-$HOME/SCALPEL3_DATA}"
+WORK_DIR="$DATA_DIR/WORK/diskviz-dfrws2007"
+
+if [[ $# -gt 0 ]]; then
+    printf 'Usage: %s\n' "${BASH_SOURCE[0]}"
+    [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]] && exit 0
+    exit 2
+fi
+
+if [[ ! -x "$SRC_DIR/diskviz" ]]; then
+    printf 'ERROR: diskviz is not built; run make first.\n' >&2
+    exit 1
+fi
+
+python3 "$SCRIPT_DIR/dfrws2007_diskviz.py" \
+    --data-dir "$DATA_DIR" --output-dir "$WORK_DIR"
+
+GROUND_TRUTH="$(<"$WORK_DIR/basedir.txt")"
+printf '\nDFRWS 2007: views 1-4 group file blocks; views 5-8 use the real disk order.\n'
+exec "$SRC_DIR/diskviz" "$WORK_DIR/actual.img.key" -d "$GROUND_TRUTH"

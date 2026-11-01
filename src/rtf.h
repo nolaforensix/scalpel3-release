@@ -93,10 +93,27 @@ typedef struct RtfValidationSummary {
   bool active_deep_payload;
   uint64_t completed_deep_payloads;
   uint64_t completed_integrity_payloads;
+  uint64_t failed_theme_start;
+  uint64_t failed_theme_length;
 } RtfValidationSummary;
 
 #define RTF_SEARCH_MAGIC UINT32_C(0x52544631)
 #define RTF_STATE_ENVELOPE_MAGIC UINT32_C(0x52544633)
+#define RTF_REPAIR_ENVELOPE_MAGIC UINT32_C(0x52544634)
+#define RTF_ZIP_REPAIR_VERSION UINT64_C(2)
+#define RTF_ZIP_REPAIR_CONTEXT_LIMIT UINT64_C(4194304)
+#define RTF_ZIP_REPAIR_PACKAGE_LIMIT UINT64_C(1048576)
+#define RTF_ZIP_REPAIR_MEMBER_LIMIT UINT64_C(64)
+#define RTF_ZIP_REPAIR_BLOCK_LIMIT UINT64_C(8192)
+#define RTF_ZIP_REPAIR_SLOT_LIMIT UINT64_C(32)
+#define RTF_ZIP_REPAIR_SCAN_LIMIT UINT64_C(1048576)
+#define RTF_ZIP_REPAIR_TRIAL_LIMIT (6 * RTF_REASSEMBLY_EMBEDDED_HYPOTHESIS_LIMIT)
+#define RTF_ZIP_REPAIR_BYTE_LIMIT UINT64_C(268435456)
+#define RTF_ZIP_REPAIR_OUTPUT_LIMIT UINT64_C(4)
+
+#ifndef RTF_ZIP_REPAIR_OBSERVE
+#define RTF_ZIP_REPAIR_OBSERVE(event, repair, cursor) ((void)0)
+#endif
 typedef enum {
   RTF_SEARCH_NONE, RTF_SEARCH_RANK, RTF_SEARCH_TRIAL, RTF_SEARCH_PARTIAL,
   RTF_SEARCH_BLOCK, RTF_SEARCH_COMPLETED
@@ -129,6 +146,30 @@ typedef struct {
   bool complete;
   bool local_forward;
 } RtfSearchProgress;
+
+// One bounded package context and one cumulative budget per candidate. Physical
+// mapping survives backend trimming. V2 inner choice IDs and scan cursors are
+// physical, so unrelated coverage/compaction does not invalidate completed work.
+typedef struct {
+  uint64_t length;
+  uint64_t blocks;
+  uint64_t blocksize;
+  uint64_t theme_start;
+  uint64_t theme_length;
+  uint64_t first;
+  uint64_t last;
+  uint64_t next;
+  uint64_t scanned;
+  uint64_t trials;
+  uint64_t bytes;
+  uint64_t outputs;
+  uint64_t done;
+  XXH128_hash_t context;
+  XXH128_hash_t view;
+  RtfSearchProgress inner;
+  RtfInsertionProgress *insertion;
+  int64_t *actual;
+} RtfZipRepair;
 
 // RTF_COMPLETED_CUE_INDEX_BEGIN
 #ifndef RTF_CUE_INDEX_H
@@ -901,7 +942,24 @@ typedef struct {
   RtfInsertionProgress *insertion;
   RtfCompletedCues *completed;
   bool block_scan_exhausted;
+  RtfZipRepair *repair;
 } RtfCarveState;
+
+static inline int rtf_zip_repair_inspect(const uint8_t *encoded,
+    uint64_t length, bool strict, uint64_t *lower, uint64_t *upper);
+static inline uint64_t rtf_zip_repair_extent(const uint8_t *data, uint64_t length);
+static inline void rtf_zip_repair_capture(CarveInfo *candidate);
+static inline bool rtf_zip_repair_search(ThreadWork *work, CarveInfo **candidate,
+    uuid_string_t uuidp, uuid_string_t uuidc);
+static inline bool rtf_zip_repair_checkpoint(ThreadWork *work,
+    CarveInfo *candidate, uuid_string_t uuidp, uuid_string_t uuidc,
+    RtfCarveState *inner, RtfCarveState *owner, BlockVector *original);
+static inline bool rtf_zip_repair_valid(const RtfZipRepair *repair);
+static inline RtfZipRepair *rtf_zip_repair_clone(const RtfZipRepair *repair);
+static inline void rtf_zip_repair_free(RtfZipRepair *repair);
+static inline bool rtf_zip_repair_write(const RtfZipRepair *repair, FILE *fp);
+static inline bool rtf_zip_repair_read(RtfZipRepair **repair, FILE *fp);
+static inline void rtf_search_store(CarveInfo *candidate, RtfCarveState *state);
 
 static inline bool rtf_reassembly_completed_search(
     ThreadWork *work, CarveInfo **candidate, bool following_relocated_run,
@@ -915,7 +973,8 @@ static inline RtfCarveState *rtf_search_load(CarveInfo *candidate);
 static inline void rtf_search_save(CarveInfo *candidate, RtfCarveState *state);
 static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     CarveInfo **candidate, uint64_t gap_slot, bool *extended,
-    uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state);
+    uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state,
+    RtfCarveState *repair_owner, BlockVector *original);
 static inline bool rtf_reassembly_write_inserted_at_stage(
     ThreadWork *work, CarveInfo **candidate, uint64_t gap_slot,
     bool *extended, bool following_relocated_run,
@@ -1031,6 +1090,8 @@ static inline bool rtf_reassembly_explore_partial(
     ThreadWork *work, CarveInfo **candidate,
     BlockVector *partial, uuid_string_t uuidp,
     uuid_string_t uuidc);
+static inline bool rtf_reassembly_write_adjacent_hypothesis(
+    CarveInfo **candidate, BlockVector *partial);
 static inline bool rtf_reassembly_write_composed_hypothesis(
     CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
     int64_t inserted_apparent, const int64_t *suffix,
@@ -1699,6 +1760,276 @@ static inline RtfEmbeddedValidation rtf_validate_hex_zip(
   return complete ? RTF_EMBEDDED_COMPLETE : RTF_EMBEDDED_INVALID;
 }
 
+typedef struct {
+  uint64_t local;
+  uint64_t end;
+  uint64_t expected_end;
+  bool verified;
+} RtfZipRepairMember;
+
+static inline bool rtf_zip_repair_local(const uint8_t *data, uint64_t limit,
+    uint64_t at, const ZipEntry *entry, uint64_t *start);
+static inline uint64_t rtf_zip_repair_boundary(const uint8_t *data,
+    uint64_t length, uint64_t decoded, bool lower);
+static inline bool rtf_zip_repair_member(const uint8_t *data,
+    const ZipEntry *entry);
+
+// Bound actual DEFLATE output, not just the untrusted declared size. Unlike a
+// tolerant ZIP reader, this extra-output gate also rejects unused input bytes.
+static inline bool rtf_zip_repair_member(const uint8_t *data,
+    const ZipEntry *entry) {
+  if (entry->method == ZIP_METHOD_STORED) {
+    return entry->compressed_size == entry->uncompressed_size
+        && zip_crc32(data + entry->data_offset, entry->compressed_size) == entry->crc32;
+  }
+  if (entry->method != ZIP_METHOD_DEFLATE
+      || entry->compressed_size > RTF_ZIP_REPAIR_PACKAGE_LIMIT
+      || entry->uncompressed_size > RTF_ZIP_REPAIR_PACKAGE_LIMIT) {
+    return false;
+  }
+  z_stream stream = {0};
+  uint8_t output[32768];
+  uLong crc = crc32(0L, Z_NULL, 0);
+  if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
+    return false;
+  }
+  stream.next_in = (Bytef *)(data + entry->data_offset);
+  stream.avail_in = (uInt)entry->compressed_size;
+  bool valid = false;
+  while (true) {
+    stream.next_out = output;
+    stream.avail_out = sizeof(output);
+    const int status = inflate(&stream, Z_NO_FLUSH);
+    const uint64_t produced = sizeof(output) - stream.avail_out;
+    if (stream.total_out > entry->uncompressed_size) {
+      break;
+    }
+    crc = crc32(crc, output, (uInt)produced);
+    if (status == Z_STREAM_END) {
+      valid = stream.total_out == entry->uncompressed_size
+          && stream.total_in == entry->compressed_size && (uint32_t)crc == entry->crc32;
+      break;
+    }
+    if (status != Z_OK || (produced == 0 && stream.avail_in == 0)) {
+      break;
+    }
+  }
+  inflateEnd(&stream);
+  return valid;
+}
+
+// Cross-check the local metadata before permitting any member decoder access.
+static inline bool rtf_zip_repair_local(const uint8_t *data, uint64_t limit,
+    uint64_t at, const ZipEntry *entry, uint64_t *start) {
+  if (!zip_range_available(limit, at, ZIP_LOCAL_HEADER_SIZE)
+      || zip_read_le32(data + at) != ZIP_LOCAL_HEADER_SIGNATURE
+      || zip_read_le16(data + at + 6) != entry->flags
+      || zip_read_le16(data + at + 8) != entry->method) {
+    return false;
+  }
+  const uint64_t name = zip_read_le16(data + at + 26);
+  const uint64_t extra = zip_read_le16(data + at + 28);
+  *start = at + ZIP_LOCAL_HEADER_SIZE;
+  if (!zip_range_available(limit, *start, name + extra)
+      || !zip_entry_name_matches_local(entry, data + *start, (uint16_t)name,
+                                        data + *start + name, (uint16_t)extra)) {
+    return false;
+  }
+  if (!(entry->flags & ZIP_FLAG_DATA_DESCRIPTOR)
+      && (zip_read_le32(data + at + 14) != entry->crc32
+          || zip_read_le32(data + at + 18) != entry->compressed_size
+          || zip_read_le32(data + at + 22) != entry->uncompressed_size)) {
+    return false;
+  }
+  *start += name + extra;
+  return true;
+}
+
+// Include whitespace at both ends of a decoded uncertainty interval.
+static inline uint64_t rtf_zip_repair_boundary(const uint8_t *data,
+    uint64_t length, uint64_t decoded, bool lower) {
+  uint64_t digits = 0;
+  uint64_t previous = 0;
+  for (uint64_t i = 0; i < length; i++) {
+    if (!rtf_ascii_hex(data[i])) {
+      continue;
+    }
+    if (digits == decoded * 2) {
+      return lower ? previous : i;
+    }
+    digits++;
+    previous = i + 1;
+  }
+  return lower ? previous : length;
+}
+
+// Return 0 for unsupported, 1 for completely verified, or 2 for a CRC-anchored
+// uncertainty interval. Strict mode never searches for shifted local records:
+// every indexed member must form the complete, gap-free package at its offset.
+static inline int rtf_zip_repair_inspect(const uint8_t *encoded,
+    uint64_t length, bool strict, uint64_t *lower, uint64_t *upper) {
+  uint8_t *data = NULL;
+  uint64_t size = 0;
+  uint64_t failure = 0;
+  if (!encoded || length > RTF_ZIP_REPAIR_CONTEXT_LIMIT
+      || !rtf_decode_hex(encoded, length, &data, &size, &failure)) {
+    return 0;
+  }
+  if (size > RTF_ZIP_REPAIR_PACKAGE_LIMIT
+      || !zip_range_available(size, 0, ZIP_LOCAL_HEADER_SIZE)
+      || zip_read_le32(data) != ZIP_LOCAL_HEADER_SIGNATURE) {
+    free(data);
+    return 0;
+  }
+  ZipLayout layout = {0};
+  bool found = false;
+  bool unsupported = false;
+  for (uint64_t at = 4; zip_range_available(size, at, ZIP_EOCD_SIZE); at++) {
+    if (zip_read_le32(data + at) != ZIP_EOCD_SIGNATURE
+        || at + ZIP_EOCD_SIZE + zip_read_le16(data + at + 20) != size) {
+      continue;
+    }
+    ZipLayout trial = {0};
+    if (!zip_parse_eocd(data, size, at, &trial) || trial.zip64
+        || trial.entry_count > RTF_ZIP_REPAIR_MEMBER_LIMIT) {
+      continue;
+    }
+    // Header zero survived. An interior omission is not a missing ZIP prefix.
+    trial.central_offset += trial.leading_bytes;
+    trial.leading_bytes = 0;
+    if (trial.central_offset > RTF_ZIP_REPAIR_CONTEXT_LIMIT
+        || !zip_parse_central_directory(data, size, &trial, &failure)) {
+      zip_layout_clear(&trial);
+      continue;
+    }
+    if (found) {
+      unsupported = true;
+      zip_layout_clear(&trial);
+      break;
+    }
+    found = true;
+    layout = trial;
+  }
+  if (!found || unsupported || layout.encrypted
+      || (strict && (layout.central_offset != layout.observed_central_offset
+                     || layout.archive_size != size))) {
+    zip_layout_clear(&layout);
+    free(data);
+    return 0;
+  }
+  for (uint64_t i = 1; i < layout.entry_count; i++) {
+    ZipEntry entry = layout.entries[i];
+    uint64_t j = i;
+    while (j != 0 && layout.entries[j - 1].local_offset > entry.local_offset) {
+      layout.entries[j] = layout.entries[j - 1];
+      j--;
+    }
+    layout.entries[j] = entry;
+  }
+  RtfZipRepairMember members[RTF_ZIP_REPAIR_MEMBER_LIMIT] = {{0}};
+  uint64_t verified = 0;
+  uint64_t expanded = 0;
+  for (uint64_t i = 0; i < layout.entry_count && !unsupported; i++) {
+    const ZipEntry *entry = &layout.entries[i];
+    if (entry->encrypted || entry->zip64_sizes
+        || (entry->method != ZIP_METHOD_STORED && entry->method != ZIP_METHOD_DEFLATE)
+        || entry->compressed_size > RTF_ZIP_REPAIR_PACKAGE_LIMIT
+        || entry->uncompressed_size > RTF_ZIP_REPAIR_PACKAGE_LIMIT
+        || expanded > RTF_ZIP_REPAIR_CONTEXT_LIMIT - entry->uncompressed_size
+        || (i != 0 && entry->local_offset == layout.entries[i - 1].local_offset)) {
+      unsupported = true;
+      break;
+    }
+    expanded += entry->uncompressed_size;
+    uint64_t matches = 0;
+    uint64_t local = 0;
+    uint64_t start = 0;
+    const uint64_t begin = strict ? entry->local_offset : 0;
+    for (uint64_t at = begin;
+         zip_range_available(layout.observed_central_offset, at, ZIP_LOCAL_HEADER_SIZE);
+         at++) {
+      uint64_t candidate_start = 0;
+      if (rtf_zip_repair_local(data, layout.observed_central_offset,
+                               at, entry, &candidate_start)) {
+        matches++;
+        local = at;
+        start = candidate_start;
+      }
+      if (strict || matches > 1) {
+        break;
+      }
+    }
+    if (matches > 1) {
+      unsupported = true;
+      break;
+    }
+    if (matches == 0
+        || !zip_range_available(layout.observed_central_offset, start,
+                                 entry->compressed_size)) {
+      continue;
+    }
+    ZipEntry observed = *entry;
+    observed.data_offset = start;
+    uint64_t end = start + entry->compressed_size;
+    bool valid = rtf_zip_repair_member(data, &observed);
+    if (valid && (entry->flags & ZIP_FLAG_DATA_DESCRIPTOR)) {
+      valid = zip_parse_data_descriptor(data, layout.observed_central_offset,
+                                         end, entry, &end);
+    }
+    if (!valid) {
+      continue;
+    }
+    members[i] = (RtfZipRepairMember){local, end,
+        entry->local_offset + end - local, true};
+    verified++;
+  }
+  uint64_t previous = 0;
+  uint64_t expected_previous = 0;
+  uint64_t unknown = 0;
+  uint64_t low = UINT64_MAX;
+  uint64_t high = 0;
+  for (uint64_t i = 0; i <= layout.entry_count && !unsupported; i++) {
+    if (i < layout.entry_count && !members[i].verified) {
+      unknown++;
+      continue;
+    }
+    const uint64_t start = i == layout.entry_count
+        ? layout.observed_central_offset : members[i].local;
+    const uint64_t expected = i == layout.entry_count
+        ? layout.central_offset : layout.entries[i].local_offset;
+    if (start < previous || expected < expected_previous
+        || (strict && start != previous)) {
+      unsupported = true;
+      break;
+    }
+    if (unknown != 0 || start - previous != expected - expected_previous) {
+      if (low == UINT64_MAX) {
+        low = previous;
+      }
+      high = start;
+    }
+    if (i < layout.entry_count) {
+      previous = members[i].end;
+      expected_previous = members[i].expected_end;
+    }
+    unknown = 0;
+  }
+  int result = 0;
+  if (!unsupported && verified != 0) {
+    if (low == UINT64_MAX && verified == layout.entry_count) {
+      result = 1;
+    }
+    else if (!strict && lower && upper) {
+      *lower = rtf_zip_repair_boundary(encoded, length, low, true);
+      *upper = rtf_zip_repair_boundary(encoded, length, high, false);
+      result = 2;
+    }
+  }
+  zip_layout_clear(&layout);
+  free(data);
+  return result;
+}
+
 // Validate RTF group structure and return the inclusive offset of the root
 // group's closing brace. Escaped delimiters and binary payloads do not affect
 // group depth.
@@ -1716,9 +2047,7 @@ static inline void rtf_file_validate_core(
     return;
   }
   if (summary) {
-    summary->active_deep_payload = false;
-    summary->completed_deep_payloads = 0;
-    summary->completed_integrity_payloads = 0;
+    *summary = (RtfValidationSummary){0};
   }
   *validates = false;
   *promising = false;
@@ -1816,6 +2145,10 @@ static inline void rtf_file_validate_core(
           embedded = rtf_validate_hex_zip(
               bytes + themedata_data_start,
               offset - themedata_data_start, &embedded_failure);
+          if (summary && embedded != RTF_EMBEDDED_COMPLETE) {
+            summary->failed_theme_start = themedata_data_start;
+            summary->failed_theme_length = offset - themedata_data_start;
+          }
           if (summary && embedded == RTF_EMBEDDED_COMPLETE) {
             summary->completed_deep_payloads++;
             summary->completed_integrity_payloads++;
@@ -2114,6 +2447,10 @@ static inline void rtf_candidate_validate(CarveInfo *candidate,
   if (!candidate || !candidate->b || !validates || !promising
       || !validates_to) {
     return;
+  }
+
+  if (!*validates && *promising) {
+    rtf_zip_repair_capture(candidate);
   }
 
   if (*validates) {
@@ -3106,6 +3443,123 @@ static inline bool rtf_reassembly_explore_partial(
   return false;
 }
 
+// Preserve a complete adjacent interpretation when the gap heuristic's better
+// lookahead is already in the selected partial. The caller charges spare space
+// in its existing hypothesis budget; neither the partial nor its search changes.
+//
+static inline bool rtf_reassembly_write_adjacent_hypothesis(
+    CarveInfo **candidate, BlockVector *partial) {
+
+  if (!candidate || !*candidate || !partial
+      || !scalpel_state.write_promising || scalpel_state.blocksize == 0) {
+    return false;
+  }
+  const uint64_t blocksize = scalpel_state.blocksize;
+  const uint64_t blocks = blockvector_get_num_blocks(partial);
+  const uint64_t length = blockvector_get_data_length(partial);
+  const uint64_t maximum_size =
+      scalpel_state.search_specs[(*candidate)->needleidx].MAXIMUMSIZE;
+
+  if (blocks == 0 || blocks >= UINT64_MAX / blocksize
+      || length != blocks * blocksize
+      || length >= maximum_size) {
+    return false;
+  }
+  const int64_t previous_actual = blockvector_get_actual_blocknumber(
+      partial, blocks - 1);
+  const uint64_t actual_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), blocksize);
+
+  if (previous_actual < 0 || previous_actual > INT64_MAX - 2
+      || (uint64_t)(previous_actual + 2) >= actual_blocks) {
+    return false;
+  }
+  const int64_t adjacent_actual = previous_actual + 1;
+  const int64_t lookahead_actual = adjacent_actual + 1;
+  const int64_t adjacent_apparent = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, adjacent_actual);
+  const int64_t lookahead_apparent = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, lookahead_actual);
+
+  if (adjacent_apparent < 0 || lookahead_apparent < 0
+      || filemirror_actual_block_covered(scalpel_state.filemirror,
+                                          adjacent_actual)
+      || filemirror_actual_block_covered(scalpel_state.filemirror,
+                                          lookahead_actual)
+      || apparent_block_in_blockvector(partial, adjacent_apparent)
+      || !apparent_block_in_blockvector(partial, lookahead_apparent)) {
+    return false;
+  }
+  uint64_t adjacent_length = 0;
+  uint64_t lookahead_length = 0;
+  const uint8_t *adjacent_data = (const uint8_t *)
+      filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+                                           adjacent_actual, &adjacent_length);
+  const uint8_t *lookahead_data = (const uint8_t *)
+      filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+                                           lookahead_actual, &lookahead_length);
+  const uint8_t *prefix_data = (const uint8_t *)
+      blockvector_get_data_pointer(partial);
+
+  if (!prefix_data || !adjacent_data || !lookahead_data
+      || adjacent_length == 0 || lookahead_length == 0
+      || (adjacent_length >= 5 && memcmp(adjacent_data, "{\\rtf", 5) == 0)
+      || rtf_reassembly_boundary_cost(prefix_data, length, adjacent_data,
+                                       adjacent_length) <= RTF_REASSEMBLY_SEAM_BYTES
+      || rtf_reassembly_boundary_cost(prefix_data, length, lookahead_data,
+                                       lookahead_length) > RTF_REASSEMBLY_SEAM_BYTES
+      || (rtf_reassembly_hex_window(prefix_data, length, true)
+          && rtf_reassembly_hex_window(adjacent_data, adjacent_length, false)
+          && rtf_reassembly_hex_window(lookahead_data, lookahead_length, false))) {
+    return false;
+  }
+  BlockVector *hypothesis = NULL;
+  uint64_t extension = adjacent_length < blocksize ? adjacent_length : blocksize;
+
+  if (extension > maximum_size - length) {
+    extension = maximum_size - length;
+  }
+  const uint64_t trial_length = length + extension;
+
+  clone_blockvector(partial, &hypothesis, false);
+  resize_blockvector(hypothesis, blocks + 1);
+  blockvector_set_apparent_blocknumber(hypothesis, blocks, adjacent_apparent);
+  // Materialization reads whole mapped blocks but preserves this capped extent.
+  blockvector_set_data_length(hypothesis, trial_length);
+  inflate_blockvector(hypothesis);
+
+  bool validates = false;
+  bool promising = false;
+  uint64_t validates_to = 0;
+
+  rtf_file_validate(blockvector_get_data_pointer(hypothesis),
+                    blockvector_get_data_length(hypothesis),
+                    &validates, &validates_to, &promising,
+                    (*candidate)->needleidx, scalpel_state.blocksize,
+                    (*candidate)->carvehashkey);
+  if (!validates || validates_to < length
+      || validates_to >= maximum_size
+      || validates_to >= blockvector_get_data_length(hypothesis)) {
+    free_blockvector(&hypothesis);
+    return false;
+  }
+  blockvector_set_data_length(hypothesis, validates_to + 1);
+
+  BlockVector *parent = (*candidate)->b;
+  const CarveInfoFlavor saved_flavor = (*candidate)->flavor;
+  const uint64_t saved_validates_to = (*candidate)->best_validates_to;
+
+  (*candidate)->b = hypothesis;
+  (*candidate)->flavor = PROMISING;
+  (*candidate)->best_validates_to = validates_to;
+  write_candidate(candidate, true);
+  (*candidate)->b = parent;
+  (*candidate)->flavor = saved_flavor;
+  (*candidate)->best_validates_to = saved_validates_to;
+  free_blockvector(&hypothesis);
+  return true;
+}
+
 // Test one parser-located physical gap after an inserted block. A complete RTF
 // proves the reconstructed bytes are structurally valid, but not that the block
 // mapping is unique, so successful hypotheses remain PROMISING.
@@ -3279,10 +3733,10 @@ static inline bool rtf_reassembly_write_inserted_at_stage(
     check_memory_allocation(state->insertion, __LINE__, __FILE__, "RTF insertion progress");
   }
   const bool yielded = rtf_reassembly_insert_search(
-      work, candidate, gap_slot, extended, uuidp, uuidc, state);
+      work, candidate, gap_slot, extended, uuidp, uuidc, state, NULL, NULL);
   if (!yielded && *candidate && state->progress.phase != RTF_SEARCH_NONE) {
     RtfCarveState cleared = {.progress.magic = RTF_SEARCH_MAGIC};
-    carve_put_state((*candidate)->carvehashkey, &cleared);
+    rtf_search_store(*candidate, &cleared);
   }
   rtf_free_carve_state((void **)&state);
   return yielded;
@@ -3290,7 +3744,10 @@ static inline bool rtf_reassembly_write_inserted_at_stage(
 
 static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     CarveInfo **candidate, uint64_t gap_slot, bool *extended,
-    uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state) {
+    uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state,
+    RtfCarveState *repair_owner, BlockVector *original) {
+
+  RtfZipRepair *repair = repair_owner ? repair_owner->repair : NULL;
 
   if (extended) {
     *extended = false;
@@ -3312,6 +3769,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
 
   if (gap_slot == 0 || gap_slot > parent_blocks || parent_length == 0
       || image_blocks <= 0
+      || (repair && actual_blocks > INT64_MAX)
       || gap_slot > UINT64_MAX / scalpel_state.blocksize) {
     return false;
   }
@@ -3769,11 +4227,20 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       longest_complete_blocks = progress->longest_complete;
     }
   }
-  for (int64_t apparent = (int64_t)state->progress.next_apparent;
-       apparent < image_blocks && state->progress.phase <= RTF_SEARCH_RANK; apparent++) {
+  const int64_t scan_end = repair ? (int64_t)actual_blocks : image_blocks;
+  for (int64_t scan = (int64_t)state->progress.next_apparent;
+       scan < scan_end && state->progress.phase <= RTF_SEARCH_RANK; scan++) {
+    if (repair && repair->scanned == RTF_ZIP_REPAIR_SCAN_LIMIT) {
+      break;
+    }
+    if (repair) {
+      repair->scanned++;
+    }
     scanned++;
-    const int64_t actual = filemirror_actual_blocknumber(
-        scalpel_state.filemirror, apparent);
+    const int64_t actual = repair ? scan : filemirror_actual_blocknumber(
+        scalpel_state.filemirror, scan);
+    const int64_t apparent = repair ? filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, actual) : scan;
     bool in_mapping = false;
 
     for (uint64_t slot = 0; slot < gap_slot; slot++) {
@@ -3782,7 +4249,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
         break;
       }
     }
-    if (actual >= 0 && !in_mapping
+    if (actual >= 0 && apparent >= 0 && !in_mapping
         && !filemirror_actual_block_covered(scalpel_state.filemirror,
                                             actual)) {
       const BlockValidationDecision confidence = filemirror_get_blocktype(
@@ -3798,7 +4265,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
                && memcmp(source, "{\\rtf", 5) == 0)) {
         RtfReassemblyChoice choice;
 
-        choice.apparent = apparent;
+        choice.apparent = repair ? actual : apparent;
         choice.bridge_cost = rtf_reassembly_bridge_cost(
             parent_data, prefix_length, source, source_length,
             right_data, scalpel_state.blocksize);
@@ -3899,6 +4366,9 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     }
 
     if ((scanned % RTF_REASSEMBLY_POLL_INTERVAL) == 0) {
+      if (repair) {
+        RTF_ZIP_REPAIR_OBSERVE("rank", repair, scan + 1);
+      }
       if (reassembly_check_kill_queue(work, candidate, uuidp, uuidc)) {
         free(trial_data);
         free(suffix);
@@ -3907,7 +4377,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       if (atomic_load_explicit(&REASS_RETURN_TO_IDLE,
                                memory_order_acquire)) {
         state->progress.phase = RTF_SEARCH_RANK;
-        state->progress.next_apparent = (uint64_t)apparent + 1;
+        state->progress.next_apparent = (uint64_t)scan + 1;
         const uint64_t counts[] = {hex_choice_count, syntax_choice_count, lexical_choice_count,
             confidence_choice_count, terminal_choice_count, clean_terminal_choice_count};
         const RtfReassemblyChoice *ranks[] = {hex_choices, syntax_choices, lexical_choices,
@@ -3916,8 +4386,8 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
           progress->counts[i] = counts[i];
           memcpy(progress->ranks[i], ranks[i], counts[i] * sizeof(*ranks[i]));
         }
-        rtf_search_save(*candidate, state);
-        if (reassembly_time_to_checkpoint(work->id, *candidate, uuidp, uuidc)) {
+        if (rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                      state, repair_owner, original)) {
           free(trial_data);
           free(suffix);
           return true;
@@ -3953,7 +4423,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
                    "  rank=%" PRIu64 " actual=%" PRId64
                    " hexadecimal score=%" PRIu64 " confidence=%u.\n",
                    rank + 1,
-                   filemirror_actual_blocknumber(
+                   repair ? hex_choices[rank].apparent : filemirror_actual_blocknumber(
                        scalpel_state.filemirror,
                        hex_choices[rank].apparent),
                    hex_choices[rank].bridge_cost,
@@ -4040,18 +4510,58 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
        && state->progress.phase != RTF_SEARCH_PARTIAL
        && hypotheses_written < preserved_hypothesis_limit;
        choice_index++) {
-    const int64_t actual = filemirror_actual_blocknumber(
+    // Divide the existing aggregate trial allowance between interval slots;
+    // cumulative counters survive gaps, checkpoints and map invalidation.
+    if (repair && (choice_index >= RTF_ZIP_REPAIR_TRIAL_LIMIT
+                                      / (repair->last - repair->first + 1)
+        || repair->trials == RTF_ZIP_REPAIR_TRIAL_LIMIT
+        || repair->outputs == RTF_ZIP_REPAIR_OUTPUT_LIMIT
+        || trial_length > RTF_ZIP_REPAIR_BYTE_LIMIT - repair->bytes)) {
+      break;
+    }
+    if (repair) {
+      repair->trials++;
+      repair->bytes += trial_length;
+    }
+    const int64_t actual = repair ? choices[choice_index].apparent : filemirror_actual_blocknumber(
         scalpel_state.filemirror, choices[choice_index].apparent);
+    const int64_t inserted_apparent = repair
+        ? (actual >= 0 && (uint64_t)actual < actual_blocks
+            ? filemirror_apparent_blocknumber(scalpel_state.filemirror, actual) : -1)
+        : choices[choice_index].apparent;
+    if (repair && (inserted_apparent < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || filemirror_get_blocktype(scalpel_state.filemirror, actual,
+             (*candidate)->needleidx) == BLOCK_CONFIDENCE_INVALID)) {
+      // Keep the saved interleaving and choice indices stable. Dropping a rank
+      // here would renumber later trials and replay work after compaction.
+      goto rtf_insertion_choice_complete;
+    }
     uint64_t source_length = 0;
     const uint8_t *source = (const uint8_t *)
         filemirror_actual_block_data_pointer(scalpel_state.filemirror,
                                              actual, &source_length);
 
     if (!source || source_length != scalpel_state.blocksize) {
+      progress->choice_index = choice_index + 1;
       continue;
     }
     memcpy(trial_data + prefix_length, source,
            (size_t)scalpel_state.blocksize);
+
+    // Do not let a forged group delimiter, unrecognized theme, or partial CRC
+    // progress enter any old publication/composition path. The exact retained
+    // destination, including its closing brace, must survive the insertion.
+    if (repair) {
+      const uint64_t end = repair->theme_start + repair->theme_length
+                           + scalpel_state.blocksize;
+      if (end >= trial_length || trial_data[end] != '}'
+          || rtf_zip_repair_inspect(trial_data + repair->theme_start,
+                 repair->theme_length + scalpel_state.blocksize,
+                 true, NULL, NULL) != 1) {
+        goto rtf_insertion_choice_complete;
+      }
+    }
 
     bool trial_validates = false;
     bool trial_promising = false;
@@ -4125,7 +4635,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
 
     // Compose a displaced block with a later physical gap only after the parser
     // consumes the inserted block and locates the second discontinuity.
-    if (!trial_validates && !choices[choice_index].terminal_only
+    if (!repair && !trial_validates && !choices[choice_index].terminal_only
         && parsed_length > prefix_length + scalpel_state.blocksize
         && suffix_count > 1) {
       const uint64_t failure_block = trial_validates_to
@@ -4173,7 +4683,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
 
       for (uint64_t slot = 0;
            !duplicates_suffix && slot < used_suffix_blocks; slot++) {
-        if (suffix[slot] == choices[choice_index].apparent) {
+        if (suffix[slot] == inserted_apparent) {
           duplicates_suffix = true;
           break;
         }
@@ -4252,7 +4762,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       // contain the displaced block. Exclude it only when the validated
       // hypothesis actually consumes that occurrence from the suffix.
       for (uint64_t slot = 0; slot < used_suffix_blocks; slot++) {
-        if (suffix[slot] == choices[choice_index].apparent) {
+        if (suffix[slot] == inserted_apparent) {
           duplicates_suffix = true;
           break;
         }
@@ -4271,7 +4781,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
               blockvector_get_apparent_blocknumber(parent, slot));
         }
         blockvector_set_apparent_blocknumber(
-            hypothesis, gap_slot, choices[choice_index].apparent);
+            hypothesis, gap_slot, inserted_apparent);
         for (uint64_t slot = gap_slot + 1;
              slot < hypothesis_blocks; slot++) {
           blockvector_set_apparent_blocknumber(
@@ -4286,9 +4796,20 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
         (*candidate)->b = hypothesis;
         (*candidate)->flavor = PROMISING;
         (*candidate)->best_validates_to = trial_validates_to;
-        rtf_write_terminal_extent_alternative(
-            candidate, trial_validates_to + 1);
+        if (!repair) {
+          rtf_write_terminal_extent_alternative(candidate, trial_validates_to + 1);
+        }
+        else if (repair->outputs + 1 < RTF_ZIP_REPAIR_OUTPUT_LIMIT
+                 && trial_data[trial_validates_to] == 0) {
+          // The package is unchanged by removing outer terminal padding. Charge
+          // this complete alternative as an output even if publication dedups.
+          repair->outputs++;
+          rtf_write_terminal_extent_alternative(candidate, trial_validates_to + 1);
+        }
         write_candidate(candidate, true);
+        if (repair) {
+          repair->outputs++;
+        }
         (*candidate)->b = parent;
         (*candidate)->flavor = saved_flavor;
         (*candidate)->best_validates_to = saved_validates_to;
@@ -4303,6 +4824,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       }
     }
 
+rtf_insertion_choice_complete:
     progress->choice_index = choice_index + 1;
     progress->written = hypotheses_written;
     progress->composed = composed_hypotheses_written;
@@ -4314,6 +4836,9 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     progress->partial_integrity = best_partial_integrity;
     progress->partial_choice = best_partial_choice;
     if (((choice_index + 1) % 8) == 0) {
+      if (repair) {
+        RTF_ZIP_REPAIR_OBSERVE("trial", repair, choice_index + 1);
+      }
       if (reassembly_check_kill_queue(work, candidate, uuidp, uuidc)) {
         free(trial_data);
         free(suffix);
@@ -4322,8 +4847,8 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       if (atomic_load_explicit(&REASS_RETURN_TO_IDLE,
                                memory_order_acquire)) {
         state->progress.phase = RTF_SEARCH_TRIAL;
-        rtf_search_save(*candidate, state);
-        if (reassembly_time_to_checkpoint(work->id, *candidate, uuidp, uuidc)) {
+        if (rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                      state, repair_owner, original)) {
           free(trial_data);
           free(suffix);
           return true;
@@ -4359,6 +4884,14 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     inflate_blockvector(partial);
     blockvector_set_data_length(
         partial, best_partial_blocks * (uint64_t)scalpel_state.blocksize);
+    // Only spend unused capacity after the old trials. Requiring an old output
+    // also keeps the zero-output fallback route unchanged. PARTIAL already
+    // prevents replay when the child checkpoints independently of its parent.
+    if (!repair && hypotheses_written != 0
+        && hypotheses_written < preserved_hypothesis_limit
+        && rtf_reassembly_write_adjacent_hypothesis(candidate, partial)) {
+      hypotheses_written++;
+    }
     state->progress.phase = RTF_SEARCH_PARTIAL;
     // The child can checkpoint independently; do not launch it again when the
     // parent resumes. Preserve the parent's completed hypothesis accounting.
@@ -4501,7 +5034,7 @@ static inline bool rtf_reassembly_completed_search(
                                 "RTF completed insertion");
       }
       if (rtf_reassembly_insert_search(work, candidate, gap, NULL,
-                                      uuidp, uuidc, state)) {
+                                      uuidp, uuidc, state, NULL, NULL)) {
         rtf_free_carve_state((void **)&state);
         return true;
       }
@@ -4548,6 +5081,9 @@ static inline void rtf_reassembly(ThreadWork *work,
 
   (*candidate)->chopped = false;
   inflate_blockvector((*candidate)->b);
+  if (rtf_zip_repair_search(work, candidate, uuidp, uuidc)) {
+    return;
+  }
   bool following_relocated_run = !rtf_candidate_is_contiguous(*candidate);
   RtfCarveState *resume = rtf_search_load(*candidate);
   if (resume) {
@@ -4658,6 +5194,12 @@ static inline void rtf_reassembly(ThreadWork *work,
       return;
     }
 
+    if (current_summary.failed_theme_length) {
+      rtf_zip_repair_capture(*candidate);
+      if (rtf_zip_repair_search(work, candidate, uuidp, uuidc)) {
+        return;
+      }
+    }
     uint64_t keep_blocks = current_promising
         ? (current_validates_to + 1) / scalpel_state.blocksize
         : CEILDIV(current_validates_to + 1, scalpel_state.blocksize);
@@ -4770,13 +5312,14 @@ static inline void rtf_reassembly(ThreadWork *work,
         bool adjacent_validates = false;
         bool adjacent_promising = false;
         uint64_t adjacent_validates_to = 0;
+        RtfValidationSummary adjacent_summary = {0};
 
-        rtf_file_validate(blockvector_get_data_pointer(blockvector),
+        rtf_file_validate_core(blockvector_get_data_pointer(blockvector),
                           blockvector_get_data_length(blockvector),
                           &adjacent_validates, &adjacent_validates_to,
                           &adjacent_promising, (*candidate)->needleidx,
                           scalpel_state.blocksize,
-                          (*candidate)->carvehashkey);
+                          (*candidate)->carvehashkey, &adjacent_summary);
         const bool consumes_adjacent = !adjacent_is_gap
             && (adjacent_validates
                 || (adjacent_promising
@@ -4791,6 +5334,12 @@ static inline void rtf_reassembly(ThreadWork *work,
           continue;
         }
 
+        if (adjacent_summary.failed_theme_length) {
+          rtf_zip_repair_capture(*candidate);
+          if (rtf_zip_repair_search(work, candidate, uuidp, uuidc)) {
+            return;
+          }
+        }
         deflate_blockvector_single_block(blockvector, trial_slot, old_length);
         resize_blockvector(blockvector, trial_slot);
         blockvector_set_data_length(
@@ -5051,7 +5600,7 @@ rtf_reassembly_poll:
 
     if (resumed_scan) {
       RtfCarveState cleared = {.progress.magic = RTF_SEARCH_MAGIC};
-      carve_put_state((*candidate)->carvehashkey, &cleared);
+      rtf_search_store(*candidate, &cleared);
     }
     if (best_apparent < 0) {
       resize_blockvector(blockvector, trial_slot);
@@ -5102,6 +5651,350 @@ rtf_reassembly_poll:
   }
 }
 
+// Bound context at the root closing delimiter, honoring escapes and binary
+// counts. This is an extent locator ONLY: it neither validates payloads nor
+// publishes anything. All inserted outputs still use the full RTF validator.
+static inline uint64_t rtf_zip_repair_extent(const uint8_t *data, uint64_t length) {
+  uint64_t offset = 0;
+  uint32_t depth = 0;
+  if (length < 7 || memcmp(data, "{\\rtf", 5) != 0) {
+    return 0;
+  }
+  while (offset < length) {
+    const uint8_t value = data[offset++];
+    if (value == '{') {
+      if (++depth > RTF_MAXIMUM_GROUP_DEPTH) {
+        return 0;
+      }
+    }
+    else if (value == '}') {
+      if (depth == 0) {
+        return 0;
+      }
+      if (--depth == 0) {
+        while (offset < length && strchr(" \t\r\n", data[offset])
+               && data[offset] != 0) {
+          offset++;
+        }
+        if (offset < length && data[offset] == 0) {
+          offset++;
+        }
+        return offset;
+      }
+    }
+    else if (value == '\\') {
+      if (offset == length) {
+        return 0;
+      }
+      if (data[offset] == '\'') {
+        if (length - offset < 3 || !rtf_ascii_hex(data[offset + 1])
+            || !rtf_ascii_hex(data[offset + 2])) {
+          return 0;
+        }
+        offset += 3;
+        continue;
+      }
+      if (!isalpha((unsigned char)data[offset])) {
+        offset++;
+        continue;
+      }
+      const uint64_t start = offset;
+      while (offset < length && isalpha((unsigned char)data[offset])) {
+        if (++offset - start > RTF_MAXIMUM_CONTROL_WORD) {
+          return 0;
+        }
+      }
+      const bool binary = offset - start == 3 && memcmp(data + start, "bin", 3) == 0;
+      const bool negative = offset < length && data[offset] == '-';
+      if (negative) {
+        offset++;
+      }
+      const uint64_t number_start = offset;
+      uint64_t number = 0;
+      while (offset < length && isdigit((unsigned char)data[offset])) {
+        const uint8_t digit = data[offset++] - '0';
+        if (number > (UINT64_MAX - digit) / 10) {
+          return 0;
+        }
+        number = number * 10 + digit;
+      }
+      const bool has_number = offset != number_start;
+      if (offset < length && data[offset] == ' ') {
+        offset++;
+      }
+      if (binary) {
+        if (negative || !has_number || number > length - offset) {
+          return 0;
+        }
+        offset += number;
+      }
+    }
+    else if (value == 0 || (value < 0x20 && !strchr("\t\r\n", value))) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+// Preserve an entire bounded physical view before either backend or RTF-local
+// trimming. Only the parser's failed theme destination may seed localization.
+static inline void rtf_zip_repair_capture(CarveInfo *candidate) {
+  if (!candidate || !candidate->b || !scalpel_state.write_promising
+      || scalpel_state.blocksize == 0
+      || scalpel_state.blocksize > RTF_ZIP_REPAIR_PACKAGE_LIMIT) {
+    return;
+  }
+  const uint64_t length = blockvector_get_data_length(candidate->b);
+  const uint64_t blocks = blockvector_get_num_blocks(candidate->b);
+  if (length == 0 || length > RTF_ZIP_REPAIR_CONTEXT_LIMIT
+      || blocks == 0 || blocks > RTF_ZIP_REPAIR_BLOCK_LIMIT) {
+    return;
+  }
+  RtfCarveState *owner = carve_get_state(candidate->carvehashkey);
+  if (owner && owner->repair) {
+    rtf_free_carve_state((void **)&owner);
+    return;
+  }
+  bool validates = false;
+  bool promising = false;
+  uint64_t to = 0;
+  RtfValidationSummary summary = {0};
+  const uint8_t *data = (const uint8_t *)blockvector_get_data_pointer(candidate->b);
+  rtf_file_validate_core((char *)data, length, &validates, &to, &promising,
+      candidate->needleidx, scalpel_state.blocksize, candidate->carvehashkey, &summary);
+  uint64_t lower = 0;
+  uint64_t upper = 0;
+  if (!summary.failed_theme_length || !promising
+      || rtf_zip_repair_inspect(data + summary.failed_theme_start,
+             summary.failed_theme_length, false, &lower, &upper) != 2) {
+    rtf_free_carve_state((void **)&owner);
+    return;
+  }
+  lower = (summary.failed_theme_start + lower) / scalpel_state.blocksize;
+  upper = (summary.failed_theme_start + upper) / scalpel_state.blocksize;
+  // Every trial must be strictly inside the retained hexadecimal destination.
+  const uint64_t first_hex = CEILDIV(summary.failed_theme_start,
+                                     scalpel_state.blocksize);
+  if (lower < first_hex) {
+    lower = first_hex;
+  }
+  if (lower == 0 || upper < lower || upper - lower >= RTF_ZIP_REPAIR_SLOT_LIMIT
+      || upper >= blocks) {
+    rtf_free_carve_state((void **)&owner);
+    return;
+  }
+  RtfZipRepair *repair = calloc(1, sizeof(*repair));
+  check_memory_allocation(repair, __LINE__, __FILE__, "RTF ZIP repair");
+  repair->actual = malloc(RTF_ZIP_REPAIR_BLOCK_LIMIT * sizeof(*repair->actual));
+  check_memory_allocation(repair->actual, __LINE__, __FILE__, "RTF ZIP repair mapping");
+  uint8_t *context = malloc(RTF_ZIP_REPAIR_CONTEXT_LIMIT);
+  check_memory_allocation(context, __LINE__, __FILE__, "RTF ZIP capture bytes");
+  const uint64_t maximum = scalpel_state.search_specs[candidate->needleidx].MAXIMUMSIZE;
+  const uint64_t limit = maximum < RTF_ZIP_REPAIR_CONTEXT_LIMIT
+      ? maximum : RTF_ZIP_REPAIR_CONTEXT_LIMIT;
+  const uint64_t image_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), scalpel_state.blocksize);
+  for (uint64_t i = 0; i < RTF_ZIP_REPAIR_BLOCK_LIMIT
+       && repair->length + scalpel_state.blocksize <= limit; i++) {
+    int64_t actual = -1;
+    if (i < blocks) {
+      actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    }
+    else if (i != 0 && repair->actual[i - 1] < INT64_MAX) {
+      actual = repair->actual[i - 1] + 1;
+    }
+    // Mapping/coverage accessors index directly; the data-pointer EOF guard is
+    // too late when a block-aligned image ends before the capture budget does.
+    if (actual >= 0 && (uint64_t)actual >= image_blocks) {
+      RTF_ZIP_REPAIR_OBSERVE("capture-eof", repair, i);
+      break;
+    }
+    if (actual < 0 || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual) < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      break;
+    }
+    uint64_t available = 0;
+    const uint8_t *source = (const uint8_t *)filemirror_actual_block_data_pointer(
+        scalpel_state.filemirror, actual, &available);
+    if (!source || available == 0
+        || (i >= blocks && available >= 5 && memcmp(source, "{\\rtf", 5) == 0)) {
+      break;
+    }
+    if (available > scalpel_state.blocksize) {
+      available = scalpel_state.blocksize;
+    }
+    repair->actual[repair->blocks++] = actual;
+    memcpy(context + repair->length, source, (size_t)available);
+    repair->length += available;
+    if (available < scalpel_state.blocksize) {
+      break;
+    }
+  }
+  if (repair->length < length || memcmp(context, data, (size_t)length) != 0) {
+    free(context);
+    rtf_zip_repair_free(repair);
+    rtf_free_carve_state((void **)&owner);
+    return;
+  }
+  const uint64_t extent = rtf_zip_repair_extent(context, repair->length);
+  if (extent > summary.failed_theme_start + summary.failed_theme_length) {
+    repair->length = extent;
+    repair->blocks = CEILDIV(extent, scalpel_state.blocksize);
+  }
+  repair->actual = realloc(repair->actual, repair->blocks * sizeof(*repair->actual));
+  check_memory_allocation(repair->actual, __LINE__, __FILE__, "RTF ZIP compact mapping");
+  repair->context = XXH3_128bits(context, (size_t)repair->length);
+  free(context);
+  repair->blocksize = scalpel_state.blocksize;
+  repair->theme_start = summary.failed_theme_start;
+  repair->theme_length = summary.failed_theme_length;
+  repair->first = lower;
+  repair->last = upper;
+  repair->next = lower;
+  repair->inner.magic = RTF_SEARCH_MAGIC;
+  if (!owner) {
+    owner = calloc(1, sizeof(*owner));
+    check_memory_allocation(owner, __LINE__, __FILE__, "RTF ZIP owner state");
+    owner->progress.magic = RTF_SEARCH_MAGIC;
+  }
+  owner->repair = repair;
+  carve_put_state(candidate->carvehashkey, owner);
+  rtf_free_carve_state((void **)&owner);
+}
+
+// Publish only the original candidate to the checkpoint queue. The temporary
+// full package view is freed by the caller; its physical mapping is serialized.
+static inline bool rtf_zip_repair_checkpoint(ThreadWork *work,
+    CarveInfo *candidate, uuid_string_t uuidp, uuid_string_t uuidc,
+    RtfCarveState *inner, RtfCarveState *owner, BlockVector *original) {
+  if (!owner) {
+    rtf_search_save(candidate, inner);
+    return reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc);
+  }
+  BlockVector *context = candidate->b;
+  candidate->b = original;
+  owner->repair->inner = inner->progress;
+  owner->repair->view = validator_search_view(candidate);
+  RTF_ZIP_REPAIR_OBSERVE("save", owner->repair, inner->progress.next_apparent);
+  carve_put_state(candidate->carvehashkey, owner);
+  const bool yielded = reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc);
+  if (!yielded) {
+    candidate->b = context;
+  }
+  return yielded;
+}
+
+// Resume outer localization and inner supported one-block insertion together.
+// Retained rankings and cursors are physical; newly covered choices are skipped
+// without resetting spent budgets or renumbering the established interleaving.
+static inline bool rtf_zip_repair_search(ThreadWork *work, CarveInfo **candidate,
+    uuid_string_t uuidp, uuid_string_t uuidc) {
+  RtfCarveState *owner = carve_get_state((*candidate)->carvehashkey);
+  if (!owner || !owner->repair || owner->repair->done) {
+    rtf_free_carve_state((void **)&owner);
+    return false;
+  }
+  RtfZipRepair *repair = owner->repair;
+  RTF_ZIP_REPAIR_OBSERVE("enter", repair, repair->inner.next_apparent);
+  BlockVector *original = (*candidate)->b;
+  BlockVector *context = NULL;
+  bool eligible = rtf_zip_repair_valid(repair)
+      && repair->blocksize == scalpel_state.blocksize;
+  const uint64_t actual_blocks = scalpel_state.blocksize
+      ? CEILDIV(filemirror_filesize(scalpel_state.filemirror), scalpel_state.blocksize) : 0;
+  if (eligible && repair->inner.phase != RTF_SEARCH_NONE
+      && !XXH128_isEqual(repair->view, validator_search_view(*candidate))) {
+    RTF_ZIP_REPAIR_OBSERVE("view-change", repair, repair->inner.next_apparent);
+  }
+  for (uint64_t i = 0; eligible && i < repair->blocks; i++) {
+    if ((uint64_t)repair->actual[i] >= actual_blocks
+        || filemirror_apparent_blocknumber(scalpel_state.filemirror, repair->actual[i]) < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, repair->actual[i])
+        || (i < blockvector_get_num_blocks(original)
+            && blockvector_get_actual_blocknumber(original, i) != repair->actual[i])) {
+      eligible = false;
+    }
+  }
+  if (eligible) {
+    clone_blockvector(original, &context, false);
+    deflate_blockvector(context);
+    resize_blockvector(context, repair->blocks);
+    for (uint64_t i = 0; i < repair->blocks; i++) {
+      blockvector_set_apparent_blocknumber(context, i,
+          filemirror_apparent_blocknumber(scalpel_state.filemirror, repair->actual[i]));
+    }
+    blockvector_set_data_length(context, repair->length);
+    inflate_blockvector(context);
+    eligible = XXH128_isEqual(repair->context, XXH3_128bits(
+        blockvector_get_data_pointer(context), (size_t)repair->length));
+  }
+  if (eligible) {
+    while (repair->next <= repair->last
+           && repair->outputs < RTF_ZIP_REPAIR_OUTPUT_LIMIT
+           && repair->trials < RTF_ZIP_REPAIR_TRIAL_LIMIT
+           && repair->bytes < RTF_ZIP_REPAIR_BYTE_LIMIT) {
+      if (!repair->insertion) {
+        repair->insertion = calloc(1, sizeof(*repair->insertion));
+        check_memory_allocation(repair->insertion, __LINE__, __FILE__, "RTF ZIP inner search");
+      }
+      RtfCarveState inner = {.progress = repair->inner, .insertion = repair->insertion};
+      inner.progress.gap_slot = repair->next;
+      (*candidate)->b = context;
+      const bool yielded = rtf_reassembly_insert_search(work, candidate,
+          repair->next, NULL, uuidp, uuidc, &inner, owner, original);
+      if (!*candidate) {
+        // The kill queue destroyed the temporary vector with the candidate.
+        free_blockvector(&original);
+        rtf_free_carve_state((void **)&owner);
+        return true;
+      }
+      (*candidate)->b = original;
+      if (yielded) {
+        free_blockvector(&context);
+        rtf_free_carve_state((void **)&owner);
+        return true;
+      }
+      repair->next++;
+      repair->inner = (RtfSearchProgress){.magic = RTF_SEARCH_MAGIC};
+      free(repair->insertion);
+      repair->insertion = NULL;
+      carve_put_state((*candidate)->carvehashkey, owner);
+      if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)
+          && reassembly_time_to_checkpoint(work->id, *candidate, uuidp, uuidc)) {
+        free_blockvector(&context);
+        rtf_free_carve_state((void **)&owner);
+        return true;
+      }
+    }
+  }
+  free_blockvector(&context);
+  repair->done = 1;
+  repair->inner = (RtfSearchProgress){.magic = RTF_SEARCH_MAGIC};
+  free(repair->insertion);
+  repair->insertion = NULL;
+  carve_put_state((*candidate)->carvehashkey, owner);
+  RTF_ZIP_REPAIR_OBSERVE("done", repair, 0);
+  rtf_free_carve_state((void **)&owner);
+  return false;
+}
+
+// Preserve the repair tombstone while legacy search states are replaced. It
+// prevents later prefix searches from silently resetting the global budget.
+static inline void rtf_search_store(CarveInfo *candidate, RtfCarveState *state) {
+  RtfCarveState *old = NULL;
+  if (!state->repair) {
+    old = carve_get_state(candidate->carvehashkey);
+    if (old) {
+      state->repair = old->repair;
+    }
+  }
+  carve_put_state(candidate->carvehashkey, state);
+  if (old) {
+    state->repair = NULL;
+    rtf_free_carve_state((void **)&old);
+  }
+}
+
 // Apparent positions are retained only with the exact candidate and map view
 // that produced them. A changed view restarts ranking, not candidate recovery.
 static inline RtfCarveState *rtf_search_load(CarveInfo *candidate) {
@@ -5125,7 +6018,198 @@ static inline RtfCarveState *rtf_search_load(CarveInfo *candidate) {
 
 static inline void rtf_search_save(CarveInfo *candidate, RtfCarveState *state) {
   state->progress.view = validator_search_view(candidate);
-  carve_put_state(candidate->carvehashkey, state);
+  rtf_search_store(candidate, state);
+}
+
+static inline bool rtf_zip_repair_scalars_valid(const RtfZipRepair *repair);
+static inline bool rtf_zip_repair_inner_valid(const RtfZipRepair *repair);
+
+// Validate bounded geometry before allocating any restored variable storage.
+static inline bool rtf_zip_repair_scalars_valid(const RtfZipRepair *repair) {
+  return repair && repair->length > 0
+      && repair->length <= RTF_ZIP_REPAIR_CONTEXT_LIMIT
+      && repair->blocksize > 0 && repair->blocksize <= RTF_ZIP_REPAIR_PACKAGE_LIMIT
+      && repair->blocks > 0 && repair->blocks <= RTF_ZIP_REPAIR_BLOCK_LIMIT
+      && repair->blocks == CEILDIV(repair->length, repair->blocksize)
+      && repair->theme_start < repair->length && repair->theme_length > 0
+      && repair->theme_length < repair->length - repair->theme_start
+      && repair->first > 0 && repair->first <= repair->last
+      && repair->last < repair->blocks
+      && repair->first * repair->blocksize >= repair->theme_start
+      && repair->last * repair->blocksize <= repair->theme_start + repair->theme_length
+      && repair->last - repair->first < RTF_ZIP_REPAIR_SLOT_LIMIT
+      && repair->next >= repair->first && repair->next <= repair->last + 1
+      && repair->scanned <= RTF_ZIP_REPAIR_SCAN_LIMIT
+      && repair->trials <= RTF_ZIP_REPAIR_TRIAL_LIMIT
+      && repair->bytes <= RTF_ZIP_REPAIR_BYTE_LIMIT
+      && repair->outputs <= RTF_ZIP_REPAIR_OUTPUT_LIMIT && repair->done <= 1;
+}
+
+// Read bool object representations as bytes before using restored C bools.
+static inline bool rtf_zip_repair_inner_valid(const RtfZipRepair *repair) {
+  const RtfSearchProgress *p = &repair->inner;
+  const RtfInsertionProgress *r = repair->insertion;
+  if (p->magic != RTF_SEARCH_MAGIC
+      || (p->phase != RTF_SEARCH_NONE && p->phase != RTF_SEARCH_RANK
+          && p->phase != RTF_SEARCH_TRIAL)
+      || p->next_apparent > INT64_MAX
+      || (p->phase != RTF_SEARCH_NONE && (p->gap_slot != repair->next
+          || repair->next > repair->last || repair->done || !r))
+      || (p->phase == RTF_SEARCH_NONE && r)
+      || *(const uint8_t *)&p->following_relocated_run > 1
+      || *(const uint8_t *)&p->complete > 1
+      || *(const uint8_t *)&p->local_forward > 1
+      || *(const uint8_t *)&p->best.terminal_only > 1) {
+    return false;
+  }
+  if (!r) {
+    return true;
+  }
+  if (r->choice_index > RTF_ZIP_REPAIR_TRIAL_LIMIT
+      || r->written > repair->outputs || r->composed != 0
+      || r->clean_terminal > r->written
+      || *(const uint8_t *)&r->partial_integrity > 1
+      || *(const uint8_t *)&r->partial_choice.terminal_only > 1) {
+    return false;
+  }
+  for (size_t i = 0; i < 6; i++) {
+    if (r->counts[i] > RTF_REASSEMBLY_EMBEDDED_HYPOTHESIS_LIMIT) {
+      return false;
+    }
+    for (uint64_t j = 0; j < r->counts[i]; j++) {
+      if (r->ranks[i][j].apparent < 0
+          || *(const uint8_t *)&r->ranks[i][j].terminal_only > 1) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Validate mapping storage only after all scalar bounds have passed.
+static inline bool rtf_zip_repair_valid(const RtfZipRepair *repair) {
+  if (!rtf_zip_repair_scalars_valid(repair) || !repair->actual
+      || !rtf_zip_repair_inner_valid(repair)) {
+    return false;
+  }
+  for (uint64_t i = 0; i < repair->blocks; i++) {
+    if (repair->actual[i] < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// All dynamic arrays have independent ownership in hash-table/checkpoint clones.
+static inline RtfZipRepair *rtf_zip_repair_clone(const RtfZipRepair *repair) {
+  if (!repair) {
+    return NULL;
+  }
+  RtfZipRepair *copy = malloc(sizeof(*copy));
+  check_memory_allocation(copy, __LINE__, __FILE__, "RTF ZIP repair clone");
+  *copy = *repair;
+  copy->actual = malloc(repair->blocks * sizeof(*copy->actual));
+  check_memory_allocation(copy->actual, __LINE__, __FILE__, "RTF ZIP mapping clone");
+  memcpy(copy->actual, repair->actual, repair->blocks * sizeof(*copy->actual));
+  if (repair->insertion) {
+    copy->insertion = malloc(sizeof(*copy->insertion));
+    check_memory_allocation(copy->insertion, __LINE__, __FILE__, "RTF ZIP inner clone");
+    *copy->insertion = *repair->insertion;
+  }
+  return copy;
+}
+
+static inline void rtf_zip_repair_free(RtfZipRepair *repair) {
+  if (repair) {
+    free(repair->actual);
+    free(repair->insertion);
+    free(repair);
+  }
+}
+
+// V2 scalars/maps are little-endian. Existing native inner structs explicitly
+// carry ABI sizes, so an incompatible reader fails instead of misreading them.
+static inline bool rtf_zip_repair_write(const RtfZipRepair *repair, FILE *fp) {
+  if (!rtf_zip_repair_valid(repair)) {
+    return false;
+  }
+  const uint64_t fields[] = {RTF_ZIP_REPAIR_VERSION, sizeof(repair->inner),
+    sizeof(RtfInsertionProgress), repair->length, repair->blocks, repair->blocksize,
+    repair->theme_start, repair->theme_length, repair->first, repair->last,
+    repair->next, repair->scanned, repair->trials, repair->bytes, repair->outputs,
+    repair->done, repair->context.low64, repair->context.high64,
+    repair->view.low64, repair->view.high64, repair->insertion ? 1 : 0};
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    if (!rtf_completed_cues_put_u64(fp, fields[i])) {
+      return false;
+    }
+  }
+  if (fwrite(&repair->inner, sizeof(repair->inner), 1, fp) != 1
+      || (repair->insertion
+          && fwrite(repair->insertion, sizeof(*repair->insertion), 1, fp) != 1)) {
+    return false;
+  }
+  for (uint64_t i = 0; i < repair->blocks; i++) {
+    if (!rtf_completed_cues_put_u64(fp, (uint64_t)repair->actual[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Transactional restore: reject version/geometry/truncation before allocation;
+// never replace the caller's live state on a malformed or incomplete record.
+static inline bool rtf_zip_repair_read(RtfZipRepair **repair, FILE *fp) {
+  uint64_t f[21];
+  for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+    if (!rtf_completed_cues_get_u64(fp, &f[i])) {
+      return false;
+    }
+  }
+  RtfZipRepair decoded = {.length = f[3], .blocks = f[4], .blocksize = f[5],
+    .theme_start = f[6], .theme_length = f[7], .first = f[8], .last = f[9],
+    .next = f[10], .scanned = f[11], .trials = f[12], .bytes = f[13],
+    .outputs = f[14], .done = f[15], .context = {f[16], f[17]},
+    .view = {f[18], f[19]}};
+  if (f[0] != RTF_ZIP_REPAIR_VERSION || f[1] != sizeof(decoded.inner)
+      || f[2] != sizeof(RtfInsertionProgress) || f[20] > 1
+      || !rtf_zip_repair_scalars_valid(&decoded)) {
+    return false;
+  }
+  const uint64_t required = sizeof(decoded.inner)
+      + (f[20] ? sizeof(RtfInsertionProgress) : 0) + decoded.blocks * 8;
+  const long position = ftell(fp);
+  if (position < 0 || fseek(fp, 0, SEEK_END) != 0) {
+    return false;
+  }
+  const long end = ftell(fp);
+  if (fseek(fp, position, SEEK_SET) != 0 || end < position
+      || required > (uint64_t)(end - position)) {
+    return false;
+  }
+  RtfZipRepair *saved = malloc(sizeof(*saved));
+  check_memory_allocation(saved, __LINE__, __FILE__, "RTF ZIP restored state");
+  *saved = decoded;
+  bool ok = fread(&saved->inner, sizeof(saved->inner), 1, fp) == 1;
+  if (ok && f[20]) {
+    saved->insertion = malloc(sizeof(*saved->insertion));
+    check_memory_allocation(saved->insertion, __LINE__, __FILE__, "RTF ZIP restored inner");
+    ok = fread(saved->insertion, sizeof(*saved->insertion), 1, fp) == 1;
+  }
+  saved->actual = malloc(saved->blocks * sizeof(*saved->actual));
+  check_memory_allocation(saved->actual, __LINE__, __FILE__, "RTF ZIP restored mapping");
+  for (uint64_t i = 0; ok && i < saved->blocks; i++) {
+    uint64_t actual = 0;
+    ok = rtf_completed_cues_get_u64(fp, &actual) && actual <= INT64_MAX;
+    saved->actual[i] = (int64_t)actual;
+  }
+  if (!ok || !rtf_zip_repair_valid(saved)) {
+    rtf_zip_repair_free(saved);
+    return false;
+  }
+  rtf_zip_repair_free(*repair);
+  *repair = saved;
+  return true;
 }
 
 // New envelopes carry the optional completed-cue scan alongside any pending
@@ -5150,15 +6234,16 @@ static inline bool rtf_serialize_carve_state(
       return false;
     }
     const uint32_t envelope[] = {
-      RTF_STATE_ENVELOPE_MAGIC, saved->block_scan_exhausted ? 1 : 0,
-      saved->completed ? 1 : 0
+      RTF_REPAIR_ENVELOPE_MAGIC, saved->block_scan_exhausted ? 1 : 0,
+      saved->completed ? 1 : 0, saved->repair ? 1 : 0
     };
     return (!saved->block_scan_exhausted || insertion)
         && fwrite(envelope, sizeof(envelope), 1, fp) == 1
         && fwrite(&saved->progress, sizeof(saved->progress), 1, fp) == 1
         && (!saved->insertion
             || fwrite(saved->insertion, sizeof(*saved->insertion), 1, fp) == 1)
-        && (!saved->completed || rtf_completed_cues_write(saved->completed, fp));
+        && (!saved->completed || rtf_completed_cues_write(saved->completed, fp))
+        && (!saved->repair || rtf_zip_repair_write(saved->repair, fp));
   }
 
   RtfCarveState *saved = calloc(1, sizeof(*saved));
@@ -5166,15 +6251,21 @@ static inline bool rtf_serialize_carve_state(
   RtfSearchProgress *p = &saved->progress;
   uint32_t marker = 0;
   uint32_t completed = 0;
+  uint32_t repair = 0;
   bool read_ok = fread(&marker, sizeof(marker), 1, fp) == 1;
-  if (read_ok && (marker == RTF_STATE_ENVELOPE_MAGIC
+  if (read_ok && (marker == RTF_REPAIR_ENVELOPE_MAGIC
+                 || marker == RTF_STATE_ENVELOPE_MAGIC
                  || marker == UINT32_C(0x52544632))) {
     uint32_t exhausted = 0;
     read_ok = fread(&exhausted, sizeof(exhausted), 1, fp) == 1
         && exhausted <= 1;
-    if (read_ok && marker == RTF_STATE_ENVELOPE_MAGIC) {
+    if (read_ok && (marker == RTF_STATE_ENVELOPE_MAGIC
+                    || marker == RTF_REPAIR_ENVELOPE_MAGIC)) {
       read_ok = fread(&completed, sizeof(completed), 1, fp) == 1
           && completed <= 1;
+    }
+    if (read_ok && marker == RTF_REPAIR_ENVELOPE_MAGIC) {
+      read_ok = fread(&repair, sizeof(repair), 1, fp) == 1 && repair <= 1;
     }
     read_ok = read_ok && fread(p, sizeof(*p), 1, fp) == 1;
     saved->block_scan_exhausted = exhausted != 0;
@@ -5228,6 +6319,11 @@ static inline bool rtf_serialize_carve_state(
     rtf_free_carve_state((void **)&saved);
     return false;
   }
+  if (repair && !rtf_zip_repair_read(&saved->repair, fp)) {
+    rtf_free_carve_state((void **)&saved);
+    return false;
+  }
+  rtf_free_carve_state(state);
   *state = saved;
   return true;
 }
@@ -5241,6 +6337,7 @@ static inline void *rtf_clone_carve_state(const void *state) {
   check_memory_allocation(copy, __LINE__, __FILE__, "RTF search clone");
   *copy = *saved;
   copy->completed = rtf_completed_cues_clone(saved->completed);
+  copy->repair = rtf_zip_repair_clone(saved->repair);
   if (saved->insertion) {
     copy->insertion = malloc(sizeof(*copy->insertion));
     check_memory_allocation(copy->insertion, __LINE__, __FILE__, "RTF ranking clone");
@@ -5254,6 +6351,7 @@ static inline void rtf_free_carve_state(void **state) {
     RtfCarveState *saved = *state;
     free(saved->insertion);
     rtf_completed_cues_free(saved->completed);
+    rtf_zip_repair_free(saved->repair);
     free(saved);
     *state = NULL;
   }
@@ -5263,6 +6361,9 @@ static inline size_t rtf_sizeof_carve_state(const void *state) {
   const RtfCarveState *saved = state;
   return saved ? sizeof(*saved)
       + (saved->insertion ? sizeof(*saved->insertion) : 0)
+      + (saved->repair ? sizeof(*saved->repair)
+          + saved->repair->blocks * sizeof(*saved->repair->actual)
+          + (saved->repair->insertion ? sizeof(*saved->repair->insertion) : 0) : 0)
       + rtf_completed_cues_size(saved->completed) : 0;
 }
 

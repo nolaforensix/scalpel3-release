@@ -1,7 +1,7 @@
 .TH diskviz "1" "" "The scalpel3 Disk Visualizer" "The scalpel3 Disk Visualizer"
 
 .SH NAME
-diskviz \- Visualize synthetic disk image layouts
+diskviz \- Visualize disk image layouts from block maps
 
 .SH SYNOPSIS
 .B diskviz
@@ -10,18 +10,29 @@ diskviz \- Visualize synthetic disk image layouts
 
 .SH DESCRIPTION
 .PP
-\fBdiskviz\fR reads a \fI.key\fR file produced by \fBfragmentator\fR(1) and renders an interactive GUI visualization of the disk image layout using SDL2.
+\fBdiskviz\fR reads a \fI.key\fR file produced by \fBfragmentator\fR(1)
+or a DFRWS visualization script and renders the disk image layout using SDL2.
 .PP
 In block views, each disk block is a cell in a grid. Image files (PNG, JPG,
 GIF) are rendered as tiled image blocks showing the actual image content.
 Other file types are shown as colored labeled blocks. RANDOM fill blocks
 appear as colorful noise and ZERO fill blocks display "0" characters.
+UNMAPPED sectors appear dark; their ownership is unknown or outside the
+reference set. HTML, DOC, XLS and TXT files have labeled type blocks.
 .PP
 The tool has eight views. The first four illustrate files, filesystem block
 mapping, data remaining after filesystem information is lost, and header/footer
 locations for a contiguous layout. The next four illustrate the corresponding
 fragmented layout. It starts at the first view. These are illustrations based
 on the key file, not a display of scalpel3 recovery progress.
+.PP
+From the source tree, TESTS/cmdline.diskviz.dfrws2006 creates a key from the
+DFRWS 2006 image and its complete reference files and opens these eight views.
+TESTS/cmdline.diskviz.dfrws2007 uses the official DFRWS 2007 sector layout
+to map its complete files and extract previews, downloading missing inputs.
+Views 3 and 7 compare grouped file blocks with their observed disk positions.
+Filesystem connection lines use distinct colors per file and show at most
+12 fragment starts per file.
 
 .SH OPTIONS
 .PP
@@ -45,7 +56,9 @@ Jump directly to the corresponding view.
 Zoom in, zoom out, or reset zoom in the block views (3, 4, 7, and 8).
 .TP
 .B Mouse wheel
-Scroll vertically in a block view.
+Scroll vertically in a block view. In views 2 and 6, scrolling over the file list
+moves only that list; the disk layout stays fixed. Connections follow the
+visible files. The scrollbar can be dragged or clicked to move through the list.
 .TP
 .B Q / ESC
 Quit the application. Keyboard controls work from both the terminal and the

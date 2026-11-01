@@ -27,6 +27,8 @@ SCALPEL3_INSTALL_CUDA=auto
 SCALPEL3_ONNX_CONFIGURE_ARGS=()
 ONNX_INCLUDE_FIRST=""
 ONNX_LIB_FIRST=""
+FAAD_INCLUDE_FIRST=""
+FAAD_LIB_FIRST=""
 SCALPEL3_INSTALL_TMPDIR="${SCALPEL3_INSTALL_TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/scalpel3-install}"
 echo "Scalpel's ONNX version: $ONNXRUNTIME_VERSION"
 
@@ -498,16 +500,22 @@ esac
 cd "$CURDIR" || exit 1
 SCALPEL3_ONNX_ONLY=0
 SCALPEL3_ONNX_CHECK=0
+SCALPEL3_ASSUME_YES=0
+SCALPEL3_LINUX_OPTIONS=0
 for argument in "$@"; do
     case "$argument" in
         --cuda=auto|--cuda=cpu|--cuda=12|--cuda=13)
             SCALPEL3_INSTALL_CUDA="${argument#--cuda=}"
+            SCALPEL3_LINUX_OPTIONS=1
             ;;
-        --onnx-only) SCALPEL3_ONNX_ONLY=1 ;;
-        --check-onnx) SCALPEL3_ONNX_CHECK=1 ;;
+        --onnx-only) SCALPEL3_ONNX_ONLY=1; SCALPEL3_LINUX_OPTIONS=1 ;;
+        --check-onnx) SCALPEL3_ONNX_CHECK=1; SCALPEL3_LINUX_OPTIONS=1 ;;
+        --yes|-y) SCALPEL3_ASSUME_YES=1 ;;
         --help|-h)
-            echo "Usage: $0 [--cuda=auto|cpu|12|13] [--onnx-only|--check-onnx]"
+            echo "Usage: $0 [--yes] [--cuda=auto|cpu|12|13] [--onnx-only|--check-onnx]"
             echo "       $0 --elf-model-only"
+            echo "Setup asks once before installing dependencies; --yes approves unattended setup."
+            echo "Routine package confirmations are disabled after approval; sudo may request a password."
             echo "Linux: auto keeps working CUDA 12/13 libraries; otherwise CPU is explicit."
             echo "--cuda=12 or 13 installs missing libraries in your own data directory."
             echo "--cuda=cpu configures CPU inference. No NVIDIA drivers are installed or changed."
@@ -518,7 +526,7 @@ for argument in "$@"; do
         *) echo "Unknown option: $argument (see --help)" >&2; exit 1 ;;
     esac
 done
-if [ "$#" -gt 0 ] && [ "$(uname)" != "Linux" ]; then
+if [ "$SCALPEL3_LINUX_OPTIONS" -eq 1 ] && [ "$(uname)" != "Linux" ]; then
     echo "CUDA/ONNX selection options apply only to Linux." >&2
     exit 1
 fi
@@ -527,6 +535,43 @@ if [ "$SCALPEL3_ONNX_CHECK" -eq 1 ]; then
         --version "$ONNXRUNTIME_VERSION" --output "$CURDIR/.scalpel3_onnx.conf"
     exit $?
 fi
+
+confirm_installation() {
+    local answer
+
+    if [ "$SCALPEL3_ONNX_ONLY" -eq 1 ]; then
+        echo "ONNX setup may download and install runtime libraries and update local configuration."
+    else
+        echo "Setup will install or update build dependencies, then build Scalpel3."
+        echo "Some tools and libraries are installed in system locations."
+    fi
+    echo "Routine package confirmations will be accepted; sudo may still request your password."
+    if [ "$SCALPEL3_ASSUME_YES" -eq 1 ]; then
+        echo "Installation approved with --yes."
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        echo "ERROR: Installation requires confirmation. Use --yes for unattended setup." >&2
+        return 1
+    fi
+    printf 'Continue? [y/N] '
+    if ! IFS= read -r answer; then
+        echo
+        echo "Installation cancelled."
+        return 1
+    fi
+    case "$answer" in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) echo "Installation cancelled."; return 1 ;;
+    esac
+}
+
+case "$(uname)" in
+    Darwin|Linux) ;;
+    *) echo "scalpel3 is supported only on macOS and Linux." >&2; exit 1 ;;
+esac
+confirm_installation || exit 1
+
 if [ "$SCALPEL3_ONNX_ONLY" -eq 1 ]; then
     select_linux_onnx
     exit $?
@@ -543,6 +588,7 @@ reconstruct_elf_onnx_model_if_needed || exit 1
 if [ "$(uname)" == "Darwin" ]; then
     # Keep Libtool's target consistent with this native build. Its unset-target
     # default is macOS 10.0, which adds the obsolete C++ -bind_at_load flag.
+    # configure also saves this target for make invocations in later shells.
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$(sw_vers -productVersion)}"
     # Modern macOS already uses a single module; skip Libtool's obsolete probe.
     export LT_MULTI_MODULE=1
@@ -552,7 +598,7 @@ if [ "$(uname)" == "Darwin" ]; then
 	echo "Command line tools not found. Installing. This may take some time."
 	touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress;
 	PROD=$(softwareupdate -l | grep "\*.*Command Line" | tail -n 1 | sed 's/^[^C]* //')
-	softwareupdate -i "$PROD" --verbose;
+	softwareupdate -i "$PROD" --verbose || exit 1
     else
 	echo "Command line tools are installed."
     fi
@@ -580,29 +626,31 @@ if [ "$(uname)" == "Darwin" ]; then
     if [ "$MACPORTS_INSTALLED" == "yes" ]; then
 	echo "Using MacPorts to install dependencies. Please enter your password as required."
 	echo "Updating macports..."
-	sudo port selfupdate
-	sudo port install automake
-	sudo port install autoconf
-	sudo port install libtool
-	sudo port install gettext
-	sudo port install openssl
-	sudo port install yasm
-	sudo port install libelf
-	sudo port install xmlto
-	sudo port install libpng
-	sudo port install pcre2
-	sudo port install pkgconfig
-	sudo port install hdf5
-	sudo port install libjpeg-turbo
-	sudo port install mpg123
-	sudo port install libarchive
-	sudo port install bzip2
-	sudo port install xz
-	sudo port install zstd
-	sudo port install sqlite3
-	sudo port install libsdl2
-	sudo port install libsdl2_image
-	sudo port install libsdl2_ttf
+	sudo port -N selfupdate || exit 1
+	sudo port -N install automake || exit 1
+	sudo port -N install autoconf || exit 1
+	sudo port -N install cmake || exit 1
+	sudo port -N install libtool || exit 1
+	sudo port -N install gettext || exit 1
+	sudo port -N install openssl || exit 1
+	sudo port -N install yasm || exit 1
+	sudo port -N install libelf || exit 1
+	sudo port -N install xmlto || exit 1
+	sudo port -N install libpng || exit 1
+	sudo port -N install pcre2 || exit 1
+	sudo port -N install pkgconfig || exit 1
+	sudo port -N install hdf5 || exit 1
+	sudo port -N install libjpeg-turbo || exit 1
+	sudo port -N install mpg123 || exit 1
+	sudo port -N install faad2 || exit 1
+	sudo port -N install libarchive || exit 1
+	sudo port -N install bzip2 || exit 1
+	sudo port -N install xz || exit 1
+	sudo port -N install zstd || exit 1
+	sudo port -N install sqlite3 || exit 1
+	sudo port -N install libsdl2 || exit 1
+	sudo port -N install libsdl2_image || exit 1
+	sudo port -N install libsdl2_ttf || exit 1
 	CPPFLAGS="-g -I /usr/local/include -I /opt/local/include"
 	LDFLAGS="-L/usr/local/lib -L/opt/local/lib"
 	install_onnxruntime_prebuilt || exit 1
@@ -616,31 +664,36 @@ if [ "$(uname)" == "Darwin" ]; then
 
     elif [ "$BREW_INSTALLED" == "yes" ]; then
 	echo "Using Homebrew to install dependencies. Please enter your password as required."
-	brew install automake
-	brew install autoconf
-	brew install libtool
-	brew install gettext
-	brew install openssl@3
-	brew install openssh
-	brew install libelf
-	brew install xmlto
-	brew install yasm
-	brew install libpng
-	brew install jpeg-turbo
-	brew install pcre2
-	brew install pkg-config
-	brew install asciidoc
-	brew install docbook
-	brew install hdf5
-	brew install mpg123
-	brew install libarchive
-	brew install bzip2
-	brew install xz
-	brew install zstd
-	brew install sqlite
-	brew install sdl2
-	brew install sdl2_image
-	brew install sdl2_ttf
+        # Environment controls also work with older Homebrew lacking --no-ask.
+        unset HOMEBREW_ASK
+        export HOMEBREW_NO_ASK=1
+	brew install automake || exit 1
+	brew install autoconf || exit 1
+	brew install cmake || exit 1
+	brew install libtool || exit 1
+	brew install gettext || exit 1
+	brew install openssl@3 || exit 1
+	brew install openssh || exit 1
+	brew install libelf || exit 1
+	brew install xmlto || exit 1
+	brew install yasm || exit 1
+	brew install libpng || exit 1
+	brew install jpeg-turbo || exit 1
+	brew install pcre2 || exit 1
+	brew install pkg-config || exit 1
+	brew install asciidoc || exit 1
+	brew install docbook || exit 1
+	brew install hdf5 || exit 1
+	brew install mpg123 || exit 1
+	brew install faad2 || exit 1
+	brew install libarchive || exit 1
+	brew install bzip2 || exit 1
+	brew install xz || exit 1
+	brew install zstd || exit 1
+	brew install sqlite || exit 1
+	brew install sdl2 || exit 1
+	brew install sdl2_image || exit 1
+	brew install sdl2_ttf || exit 1
 
 	# determine paths based on architecture
 	if [ "$APPLEARCH" == "arm64" ]; then
@@ -663,13 +716,17 @@ if [ "$(uname)" == "Darwin" ]; then
 		sleep 5
 	fi
 
-    g++ -std=c++17 -fPIC -c "$CURDIR/src/pocketfft_mdct.cpp" -o "$CURDIR/src/pocketfft_mdct.o"
-    sudo g++ -dynamiclib \
-    -install_name /usr/local/lib/libpocketfft_mdct.dylib \
-    -o "$CURDIR/src/libpocketfft_mdct.dylib" \
-    "$CURDIR/src/pocketfft_mdct.o"
-    sudo cp -f "$CURDIR/src/libpocketfft_mdct.dylib" /usr/local/lib/
-    sudo chmod 755 /usr/local/lib/libpocketfft_mdct.dylib
+    # Compile and link with the same target; sudo can discard the environment.
+    g++ "-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" -std=c++17 -fPIC \
+        -c "$CURDIR/src/pocketfft_mdct.cpp" -o "$CURDIR/src/pocketfft_mdct.o" || exit 1
+    # Older installers linked as root; replace that generated artifact as the user.
+    rm -f "$CURDIR/src/libpocketfft_mdct.dylib" || exit 1
+    g++ "-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" -dynamiclib \
+        -install_name /usr/local/lib/libpocketfft_mdct.dylib \
+        -o "$CURDIR/src/libpocketfft_mdct.dylib" \
+        "$CURDIR/src/pocketfft_mdct.o" || exit 1
+    sudo cp -f "$CURDIR/src/libpocketfft_mdct.dylib" /usr/local/lib/ || exit 1
+    sudo chmod 755 /usr/local/lib/libpocketfft_mdct.dylib || exit 1
 
     echo "Built libpocketfft_mdct.dylib for macOS"
 
@@ -688,13 +745,13 @@ elif [ "$(uname)" == "Linux" ]; then
     if command -v apt-get >/dev/null 2>&1; then
 
         sudo apt-get update -q &&
-        sudo apt-get install -y -q \
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
             build-essential python3 python3-pip cmake curl git pkg-config \
             autoconf automake libtool libtool-bin gettext nasm \
             libssl-dev zlib1g-dev libbz2-dev libzstd-dev liblzma-dev \
             libreadline-dev libsqlite3-dev libffi-dev libncurses-dev tk-dev \
             xz-utils uuid-dev libpng-dev libjpeg-dev libpcre2-dev \
-            libfuse3-dev fuse3 libhdf5-dev libmpg123-dev libarchive-dev \
+            libfuse3-dev fuse3 libhdf5-dev libmpg123-dev libfaad-dev libarchive-dev \
             libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libelf-dev \
             libiberty-dev libndctl-dev binutils-dev xmlto texinfo || exit 1
 
@@ -711,7 +768,7 @@ elif [ "$(uname)" == "Linux" ]; then
             openssl-devel zlib-devel bzip2-devel libzstd-devel xz-devel \
             readline-devel sqlite-devel libffi-devel ncurses-devel tk-devel \
             libuuid-devel libpng-devel libjpeg-turbo-devel pcre2-devel \
-            fuse3 fuse3-devel hdf5-devel mpg123-devel libarchive-devel \
+            fuse3 fuse3-devel hdf5-devel mpg123-devel faad2-devel libarchive-devel \
             SDL2-devel SDL2_image-devel SDL2_ttf-devel elfutils-libelf-devel \
             binutils-devel ndctl-devel pkgconf-pkg-config xmlto texinfo || exit 1
 
@@ -722,54 +779,55 @@ elif [ "$(uname)" == "Linux" ]; then
 
     elif command -v zypper >/dev/null 2>&1; then
         sudo zypper -n install gcc gcc-c++ python3 python3-pip || exit 1
-        sudo zypper -n install make
-        sudo zypper -n install curl
-	sudo zypper -n install cmake
-        sudo zypper -n install git
-        sudo zypper -n install autobuild
-        sudo zypper -n install openssl
-        sudo zypper -n install libopenssl-devel
-        sudo zypper -n install zlib-devel
-        sudo zypper -n install libbz2-devel
-        sudo zypper -n install libzstd-devel
-        sudo zypper -n install libreadline5
-        sudo zypper -n install readline-devel
-        sudo zypper -n install libsqlite3-0
-        sudo zypper -n install sqlite3-devel
-        sudo zypper -n install libffi7
-        sudo zypper -n install libffi-devel
-        sudo zypper -n install ncurses
-        sudo zypper -n install ncurses-devel
-        sudo zypper -n install xz
-        sudo zypper -n install xz-devel
-        sudo zypper -n install tk-devel
-        sudo zypper -n install liblzma5
-        sudo zypper -n install lzma-sdk-devel
-        sudo zypper -n install uuid-devel
-        sudo zypper -n install libuuid-devel
-        sudo zypper -n install automake
-        sudo zypper -n install gettext-runtime
-        sudo zypper -n install gettext-tools
-        sudo zypper -n install nasm
-        sudo zypper -n install libpng16-compat-devel
-        sudo zypper -n install libpng16-devel
-        sudo zypper -n install libpng16-tools
-        sudo zypper -n install texinfo
-        sudo zypper -n install zlib-devel
-        sudo zypper -n install libndctl-devel
-        sudo zypper -n install binutils-devel
-        sudo zypper -n install xmlto
-        sudo zypper -n install libelf-devel
-        sudo zypper -n install pkg-config
-        sudo zypper -n install pcre2-devel
-        sudo zypper -n install fuse3
-        sudo zypper -n install fuse3-devel
-        sudo zypper -n install hdf5-devel
-        sudo zypper -n install libjpeg-turbo
-        sudo zypper -n install libjpeg62-devel
-        sudo zypper -n install mpg123
-        sudo zypper -n install libarchive-devel
-        sudo zypper -n install libSDL2-devel SDL2_image-devel SDL2_ttf-devel
+        sudo zypper -n install make || exit 1
+        sudo zypper -n install curl || exit 1
+	sudo zypper -n install cmake || exit 1
+        sudo zypper -n install git || exit 1
+        sudo zypper -n install autobuild || exit 1
+        sudo zypper -n install openssl || exit 1
+        sudo zypper -n install libopenssl-devel || exit 1
+        sudo zypper -n install zlib-devel || exit 1
+        sudo zypper -n install libbz2-devel || exit 1
+        sudo zypper -n install libzstd-devel || exit 1
+        sudo zypper -n install libreadline5 || exit 1
+        sudo zypper -n install readline-devel || exit 1
+        sudo zypper -n install libsqlite3-0 || exit 1
+        sudo zypper -n install sqlite3-devel || exit 1
+        sudo zypper -n install libffi7 || exit 1
+        sudo zypper -n install libffi-devel || exit 1
+        sudo zypper -n install ncurses || exit 1
+        sudo zypper -n install ncurses-devel || exit 1
+        sudo zypper -n install xz || exit 1
+        sudo zypper -n install xz-devel || exit 1
+        sudo zypper -n install tk-devel || exit 1
+        sudo zypper -n install liblzma5 || exit 1
+        sudo zypper -n install lzma-sdk-devel || exit 1
+        sudo zypper -n install uuid-devel || exit 1
+        sudo zypper -n install libuuid-devel || exit 1
+        sudo zypper -n install automake || exit 1
+        sudo zypper -n install gettext-runtime || exit 1
+        sudo zypper -n install gettext-tools || exit 1
+        sudo zypper -n install nasm || exit 1
+        sudo zypper -n install libpng16-compat-devel || exit 1
+        sudo zypper -n install libpng16-devel || exit 1
+        sudo zypper -n install libpng16-tools || exit 1
+        sudo zypper -n install texinfo || exit 1
+        sudo zypper -n install zlib-devel || exit 1
+        sudo zypper -n install libndctl-devel || exit 1
+        sudo zypper -n install binutils-devel || exit 1
+        sudo zypper -n install xmlto || exit 1
+        sudo zypper -n install libelf-devel || exit 1
+        sudo zypper -n install pkg-config || exit 1
+        sudo zypper -n install pcre2-devel || exit 1
+        sudo zypper -n install fuse3 || exit 1
+        sudo zypper -n install fuse3-devel || exit 1
+        sudo zypper -n install hdf5-devel || exit 1
+        sudo zypper -n install libjpeg-turbo || exit 1
+        sudo zypper -n install libjpeg62-devel || exit 1
+        sudo zypper -n install mpg123 || exit 1
+        sudo zypper -n install libfaad-devel || exit 1
+        sudo zypper -n install libarchive-devel || exit 1
+        sudo zypper -n install libSDL2-devel SDL2_image-devel SDL2_ttf-devel || exit 1
 
         install_onnxruntime_prebuilt || exit 1
     	CPPFLAGS+=" -I${ONNXRUNTIME_INSTALL_PREFIX}/include"
@@ -779,44 +837,45 @@ elif [ "$(uname)" == "Linux" ]; then
     # Arch family
     elif command -v pacman >/dev/null 2>&1; then
         sudo pacman -S --needed --noconfirm gcc python python-pip || exit 1
-        sudo pacman -Sqy make --noconfirm
-        sudo pacman -Sqy curl --noconfirm
-	sudo pacman -Sqy cmake --noconfirm
-        sudo pacman -Sqy git --noconfirm
-        sudo pacman -Sqy openssl --noconfirm
-        sudo pacman -Sqy bzip2 --noconfirm
-        sudo pacman -Sqy zstd --noconfirm
-        sudo pacman -Sqy readline --noconfirm
-        sudo pacman -Sqy sqlite --noconfirm
-        sudo pacman -Sqy libffi --noconfirm
-        sudo pacman -Sqy ncurses --noconfirm
-        sudo pacman -Sqy xz --noconfirm
-        sudo pacman -Sqy lzlib --noconfirm
-        sudo pacman -Sqy tk --noconfirm
-        sudo pacman -Sqy automake --noconfirm
-        sudo pacman -Sqy autoconf --noconfirm
-        sudo pacman -Sqy gettext --noconfirm
-        sudo pacman -Sqy nasm --noconfirm
-        sudo pacman -Sqy libpng --noconfirm
-        sudo pacman -Sqy texinfo --noconfirm
-        sudo pacman -Sqy zlib --noconfirm
-        sudo pacman -Sqy ndctl --noconfirm
-        sudo pacman -Sqy binutils --noconfirm
-        sudo pacman -Sqy xmlto --noconfirm
-        sudo pacman -Sqy libelf --noconfirm
-        sudo pacman -Sqy pkgconf --noconfirm
-        sudo pacman -Sqy pcre2 --noconfirm
-        sudo pacman -Sqy fuse3 --noconfirm
-        sudo pacman -Sqy hdf5-openmpi --noconfirm
-        sudo pacman -Sqy util-linux --noconfirm
-        sudo pacman -Sqy util-linux-libs --noconfirm
-        sudo pacman -Sqy libjpeg-turbo --noconfirm
-        sudo pacman -Sqy libjpeg6-turbo --noconfirm
-        sudo pacman -Sqy mpg123 --noconfirm
-        sudo pacman -Sqy libarchive --noconfirm
-        sudo pacman -Sqy sdl2 --noconfirm
-        sudo pacman -Sqy sdl2_image --noconfirm
-        sudo pacman -Sqy sdl2_ttf --noconfirm
+        sudo pacman -Sqy make --noconfirm || exit 1
+        sudo pacman -Sqy curl --noconfirm || exit 1
+	sudo pacman -Sqy cmake --noconfirm || exit 1
+        sudo pacman -Sqy git --noconfirm || exit 1
+        sudo pacman -Sqy openssl --noconfirm || exit 1
+        sudo pacman -Sqy bzip2 --noconfirm || exit 1
+        sudo pacman -Sqy zstd --noconfirm || exit 1
+        sudo pacman -Sqy readline --noconfirm || exit 1
+        sudo pacman -Sqy sqlite --noconfirm || exit 1
+        sudo pacman -Sqy libffi --noconfirm || exit 1
+        sudo pacman -Sqy ncurses --noconfirm || exit 1
+        sudo pacman -Sqy xz --noconfirm || exit 1
+        sudo pacman -Sqy lzlib --noconfirm || exit 1
+        sudo pacman -Sqy tk --noconfirm || exit 1
+        sudo pacman -Sqy automake --noconfirm || exit 1
+        sudo pacman -Sqy autoconf --noconfirm || exit 1
+        sudo pacman -Sqy gettext --noconfirm || exit 1
+        sudo pacman -Sqy nasm --noconfirm || exit 1
+        sudo pacman -Sqy libpng --noconfirm || exit 1
+        sudo pacman -Sqy texinfo --noconfirm || exit 1
+        sudo pacman -Sqy zlib --noconfirm || exit 1
+        sudo pacman -Sqy ndctl --noconfirm || exit 1
+        sudo pacman -Sqy binutils --noconfirm || exit 1
+        sudo pacman -Sqy xmlto --noconfirm || exit 1
+        sudo pacman -Sqy libelf --noconfirm || exit 1
+        sudo pacman -Sqy pkgconf --noconfirm || exit 1
+        sudo pacman -Sqy pcre2 --noconfirm || exit 1
+        sudo pacman -Sqy fuse3 --noconfirm || exit 1
+        sudo pacman -Sqy hdf5-openmpi --noconfirm || exit 1
+        sudo pacman -Sqy util-linux --noconfirm || exit 1
+        sudo pacman -Sqy util-linux-libs --noconfirm || exit 1
+        sudo pacman -Sqy libjpeg-turbo --noconfirm || exit 1
+        sudo pacman -Sqy libjpeg6-turbo --noconfirm || exit 1
+        sudo pacman -Sqy mpg123 --noconfirm || exit 1
+        sudo pacman -S --needed --noconfirm faad2 || exit 1
+        sudo pacman -Sqy libarchive --noconfirm || exit 1
+        sudo pacman -Sqy sdl2 --noconfirm || exit 1
+        sudo pacman -Sqy sdl2_image --noconfirm || exit 1
+        sudo pacman -Sqy sdl2_ttf --noconfirm || exit 1
 
         install_onnxruntime_prebuilt || exit 1
     	CPPFLAGS+=" -I${ONNXRUNTIME_INSTALL_PREFIX}/include"
@@ -854,6 +913,18 @@ fi
 
 CURDIR=`pwd`
 GUESSLANG="$CURDIR/src/guesslang"
+
+# Playback-oriented FAAD releases may hide encoded channel-count mismatches.
+# Keep package-manager libraries untouched; use a private static build if needed.
+if ! CPPFLAGS="${ONNX_INCLUDE_FIRST}-I/usr/local/include $CPPFLAGS" \
+     LDFLAGS="${ONNX_LIB_FIRST}-L/usr/local/lib $LDFLAGS -Wl,-rpath,/usr/local/lib" \
+     python3 "$CURDIR/src/faad_setup.py" --check-only; then
+    FAAD_PREFIX="$SCALPEL3_INSTALL_TMPDIR/faad2-2.11.4-$(uname -s)-$(uname -m)"
+    python3 "$CURDIR/src/faad_setup.py" --prefix "$FAAD_PREFIX" || exit 1
+    FAAD_INCLUDE_FIRST="-I$FAAD_PREFIX/include "
+    FAAD_LIB_FIRST="-L$FAAD_PREFIX/lib "
+fi
+
 fix_platform_make &&
     autoreconf -fi && aclocal && automake --gnu --add-missing && autoconf &&
     cd "$CURDIR/src" &&
@@ -880,10 +951,10 @@ fix_platform_make &&
     # unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH \
     #     LIBRARY_PATH LD_LIBRARY_PATH DYLD_LIBRARY_PATH &&
     # Ensure /usr/local gets searched first (libbacktrace + other locally-installed things)
-    CPPFLAGS="${ONNX_INCLUDE_FIRST}-I/usr/local/include $CPPFLAGS" \
-    LDFLAGS="${ONNX_LIB_FIRST}-L/usr/local/lib $LDFLAGS -Wl,-rpath,/usr/local/lib" \
+    CPPFLAGS="${FAAD_INCLUDE_FIRST}${ONNX_INCLUDE_FIRST}-I/usr/local/include $CPPFLAGS" \
+    LDFLAGS="${FAAD_LIB_FIRST}${ONNX_LIB_FIRST}-L/usr/local/lib $LDFLAGS -Wl,-rpath,/usr/local/lib" \
     LIBS="$LIBS" \
-    ./configure "${SCALPEL3_ONNX_CONFIGURE_ARGS[@]}" &&
+    ./configure --with-faad=yes "${SCALPEL3_ONNX_CONFIGURE_ARGS[@]}" &&
     cd "$CURDIR" &&
     make clean &&
     make &&

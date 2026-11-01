@@ -1077,6 +1077,9 @@ void checkpoint_test_crash_after(const char *stage);
 
 void scalpel_logo(void);
 void setup_sigint_handler(void);
+void initialize_crash_reporting(void);
+void restore_crash_handlers(const char *phase);
+void set_crash_report_directory(const char *directory);
 void generate_backtrace(void);
 void sigint_signal_handler(int sig);
 void sigsegv_signal_handler(int sig);

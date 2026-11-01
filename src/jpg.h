@@ -541,7 +541,7 @@ static inline void jpg_load_retry_checkpoint(CarveInfo *candidate,
 static inline void jpg_reassembly_finish_mapped_tail(CarveInfo *candidate,
                                                      bool *validates,
                                                      uint64_t *validates_to);
-static inline void jpg_reassembly_publish_exit_prefix(
+static inline void jpg_reassembly_publish_checkpoint_prefix(
     CarveInfo *candidate, uint64_t validates_to);
 
 static inline bool jpg_tail_is_padding_only(const char *data,
@@ -7691,14 +7691,13 @@ static inline bool jpg_reassembly_restore_fallback(
   return true;
 }
 
-// Publish the checked part of the current mapping on checkpoint-and-exit.
-// Ordinary checkpoints only save search state; they do not create partial files.
-static inline void jpg_reassembly_publish_exit_prefix(
+// Publish the checked prefix before yielding. An exit request may arrive while
+// this candidate is queued, without another opportunity to publish its progress.
+static inline void jpg_reassembly_publish_checkpoint_prefix(
     CarveInfo *candidate, uint64_t validates_to) {
   if (!candidate || !candidate->b || candidate->flavor == VALIDATED
       || !scalpel_state.write_promising || scalpel_state.blocksize == 0
       || !atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)
-      || !atomic_load_explicit(&TAKE_CHECKPOINT_AND_EXIT, memory_order_acquire)
       || validates_to == UINT64_MAX) {
     return;
   }
@@ -7737,7 +7736,6 @@ static inline bool jpg_reassembly_time_to_checkpoint(
     uint64_t *validates_to,
     const JPGForwardScanProgress *forward_progress) {
   if (!jpg_reassembly_checkpoint_requested()) {
-    jpg_reassembly_publish_exit_prefix(candidate, *validates_to);
     return false;
   }
   if (fallback && fallback->pending) {
@@ -7756,7 +7754,7 @@ static inline bool jpg_reassembly_time_to_checkpoint(
     jpg_put_decoder_state(candidate->carvehashkey, &state);
     *validates_to = forward_progress->source_length - 1;
   }
-  jpg_reassembly_publish_exit_prefix(candidate, *validates_to);
+  jpg_reassembly_publish_checkpoint_prefix(candidate, *validates_to);
   jpg_save_retry_checkpoint(candidate);
   return reassembly_time_to_checkpoint(id, candidate, uuidp, uuidc);
 }
@@ -17870,8 +17868,11 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       memset(&bridge_to_commit.suffix_boundary, 0,
              sizeof(bridge_to_commit.suffix_boundary));
     }
+    // A strong-entry override still has ranked bridge alternatives. Retain
+    // them under the existing retry budget even when it changes search mode.
     if (!advanced && format_known && have_prefix_state && best_bridge.found
-        && ((!baseline_scatter_active && !global_baseline_search
+        && ((!baseline_scatter_active
+             && (!global_baseline_search || strong_baseline_entry)
              && !global_progressive_search)
             || best_bridge.hidden_boundary_candidate)
         && (best_bridge.hidden_boundary_candidate

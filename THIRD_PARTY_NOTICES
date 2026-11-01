@@ -5,6 +5,18 @@ distributed with Scalpel3. Each license applies only to the component identified
 below. The applicable Scalpel3 license governs portions not identified here as
 third-party software.
 
+## FAAD2
+
+MOV/MP4 AAC-LC validation optionally links to FAAD2. Setup uses a suitable system
+library or builds a pinned private static library. The private build retains
+the complete source archive, license and notices in its share/doc/faad2 directory.
+FAAD2 is distributed under GNU GPL version 2 or, at the recipient's option,
+any later version.
+
+Code from FAAD2 is copyright (c) Nero AG, www.nero.com
+
+Upstream source and license: https://github.com/knik0/faad2
+
 ## pngcheck 3.0.3
 
 Portions of the PNG validator in `src/png.h` are modified from pngcheck 3.0.3,

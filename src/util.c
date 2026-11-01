@@ -28,6 +28,12 @@
 // Please see LICENSE.md, README.md, and THIRD_PARTY_NOTICES for details.
 //
 
+// Keep Darwin's loader interfaces visible even when roaring.h selects POSIX.
+// Feature macros must precede every system header in this translation unit.
+#if defined(__APPLE__) && ! defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include "scalpel.h"
 
 #include <sys/file.h>
@@ -67,7 +73,6 @@ static bool characters_match(char a, char b, bool casesensitive);
 static char *bm_baseline(char *needle, size_t needle_len, char *haystack, size_t haystack_len, size_t table[UCHAR_MAX + 1],
                          bool casesensitive);
 static size_t strlen_skip_color(const char *s);
-static int bt_full_callback(void *data, uintptr_t pc, const char *pathname, int line_number, const char *function);
 #if defined(__APPLE__)
 static int sysctl_int_by_name(const char *name, int *out);
 static int sysctl_str_by_name(const char *name, char *out, size_t out_sz);
@@ -516,104 +521,7 @@ static void *sigint_handler_thread(void *arg) {
 #pragma GCC diagnostic pop
 
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-
-// callbacks for backtrace
-void bt_error_callback(void *data, const char *message, int error_number) {
-
-  fprintf(stderr, "%s", BLACK);
-
-  if (error_number == -1) {
-    fprintf(stderr, "Backtraces require compilation with -g.\n");
-  }
-  else {
-    fprintf(stderr, "Backtrace error %d: %s\n", error_number, message);
-  }
-}
-
-
-// GGRIII: In some cases, backtrace reports line numbers that are not accurate, e.g., several lines
-// off from a crash in a debugger. This needs further investigation. Optimization artifact?
-
-static int bt_full_callback(void *data, uintptr_t pc, const char *pathname, int line_number, const char *function) {
-
-  char *filename;
-
-  // filter backtrace generating and handling functions
-  if ((pathname != NULL || function != NULL || line_number != 0) && (! function || strcmp(function, "sigsegv_signal_handler"))
-      && (! function || strcmp(function, "crash")) && (! function || strcmp(function, "generate_backtrace"))
-      && (! function || strcmp(function, "handle_error"))) {
-    filename = rindex(pathname, '/');
-    filename = (filename ? filename + 1 : (char *)pathname);
-    fprintf(stderr, "%25s\t%40s\t\t%4d\n", filename, function, line_number);
-  }
-  return 0;
-}
-
-
-#pragma GCC diagnostic pop
-
-// generate backtrace but don't exit
-void generate_backtrace(void) {
-  // grab lock to attempt to prevent garbled output from active threads
-  MUTEX_ERROR_CHECK(pthread_mutex_lock(&printf_is_available), __LINE__, __FILE__);
-
-  fprintf(stderr, "%s", BLUE);
-
-  fprintf(stderr, "\n\n\n");
-  fprintf(stderr, "* * * * * * * * * * * * * * * * * * * * * * * * * * *\n");
-  fprintf(stderr, "* * * * * * * * * * * * * * * * * * * * * * * * * * *\n");
-  fprintf(stderr, "Backtrace:\n\n");
-  fprintf(stderr, "%25s\t%40s\t\t%4s\n", "Source file", "Function", "Line");
-  fprintf(stderr, "%25s\t%40s\t\t%4s\n", "-----------", "--------", "----");
-
-  backtrace_full(bt_state, 0, bt_full_callback, bt_error_callback, NULL);
-
-  fprintf(stderr, "%s", BLACK);
-
-  // unlock output
-  MUTEX_ERROR_CHECK(pthread_mutex_unlock(&printf_is_available), __LINE__, __FILE__);
-}
-
-
-// fatal signal handler
-void sigsegv_signal_handler(int sig) {
-  // temporarily ignore signal
-  signal(sig, SIG_IGN);
-
-  // NOTE: no mutex here — pthread_mutex_lock is not async-signal-safe
-  // and will deadlock if the crashing thread already holds the lock.
-  // Output may be garbled but at least the backtrace will appear.
-
-  fprintf(stderr, "%s", RED);
-
-  fprintf(stderr, "\n\n\n");
-  fprintf(stderr, "* * * * * * * * * * * * * * * * * * * * * * * * * * *\n");
-  fprintf(stderr, "* * * * * * * * * * * * * * * * * * * * * * * * * * *\n");
-  fprintf(stderr, "\nscalpel3 is crashing and trying hard to create a backtrace, "
-                  "but this may fail.\n"
-                  "Additionally, the backtrace may be interspersed with other output "
-                  "as scalpel3 shuts down.\n"
-                  "Please report the backtrace information, which appears in red text,"
-                  " to the authors via\n"
-                  "email to golden@cct.lsu.edu.\n\n");
-  fprintf(stderr, "Backtrace:\n\n");
-  fprintf(stderr, "%25s\t%40s\t\t%4s\n", "Source file", "Function", "Line");
-  fprintf(stderr, "%25s\t%40s\t\t%4s\n", "-----------", "--------", "----");
-
-  backtrace_full(bt_state, 0, bt_full_callback, bt_error_callback, NULL);
-
-  fprintf(stderr, "%s", BLACK);
-
-  // IMPORTANT: output is NOT unlocked, so crash dump will be more visible! Must exit here.
-
-  // // grab lock to attempt to prevent garbled output from active threads
-  // MUTEX_ERROR_CHECK(pthread_mutex_unlock(&printf_is_available), __LINE__, __FILE__);
-
-  // die
-  exit(-1);
-}
+#include "crash_report.h"
 
 
 // append 'n' stars at 'p'.

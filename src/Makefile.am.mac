@@ -7,6 +7,9 @@ endif
 
 ONNXRUNTIME_LIBDIR ?= /usr/local/lib
 
+# Also retain the configured target for child tools that consult the environment.
+export MACOSX_DEPLOYMENT_TARGET = @MACOSX_DEPLOYMENT_TARGET@
+
 scalpel3_CFLAGS = -Wno-deprecated-declarations -Wmissing-prototypes -Wextra -Wall -Wstrict-prototypes \
                   -O3 -g -I/opt/local/include -DSIMDE_ENABLE_OPENMP -fopenmp-simd -march=native -mtune=native
 
@@ -64,6 +67,30 @@ diskviz_SOURCES = diskviz.c diskviz_index.c colors.c hashv4.c common.c prioque.c
 # init_scalpel3.sh supplies the runtime path through LDFLAGS, which Automake appends.
 scalpel3_LDFLAGS  = -L$(ONNXRUNTIME_LIBDIR)
 scalpel3_LDADD    = -lonnxruntime
+
+DSYMUTIL ?= dsymutil
+EXTRA_DIST = link_with_dsym.sh
+# Run after linking, including an explicit "make scalpel3", not only initial setup.
+scalpel3_LINK = DSYMUTIL="$(DSYMUTIL)" $(SHELL) $(srcdir)/link_with_dsym.sh $@ \
+                $(LIBTOOL) $(AM_V_lt) --tag=CXX $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) \
+                --mode=link $(CXXLD) $(scalpel3_CXXFLAGS) $(CXXFLAGS) \
+                $(scalpel3_LDFLAGS) $(LDFLAGS) -o $@
+.DELETE_ON_ERROR: scalpel3$(EXEEXT)
+
+all-local: scalpel3.dSYM/Contents/Resources/DWARF/scalpel3
+
+scalpel3.dSYM/Contents/Resources/DWARF/scalpel3: scalpel3$(EXEEXT)
+	$(DSYMUTIL) scalpel3$(EXEEXT) -o scalpel3.dSYM
+
+install-exec-hook: scalpel3.dSYM/Contents/Resources/DWARF/scalpel3
+	$(MKDIR_P) "$(DESTDIR)$(bindir)/scalpel3.dSYM"
+	cp -R scalpel3.dSYM/. "$(DESTDIR)$(bindir)/scalpel3.dSYM/"
+
+clean-local:
+	rm -rf scalpel3.dSYM
+
+uninstall-local:
+	rm -rf "$(DESTDIR)$(bindir)/scalpel3.dSYM"
 
 blockmapfs_LDFLAGS   = -Wl,-dead_strip -Wl,-dead_strip_dylibs
 diskviz_LDFLAGS = @SDL2_LIBS@ @SDL2_IMAGE_LIBS@ @SDL2_TTF_LIBS@

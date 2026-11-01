@@ -79,6 +79,18 @@ typedef enum {
   FTYPE_MP3,
   FTYPE_PDF,
   FTYPE_ABC,
+  FTYPE_HTML,
+  FTYPE_DOC,
+  FTYPE_XLS,
+  FTYPE_TXT,
+  FTYPE_MBOX,
+  FTYPE_EXE,
+  FTYPE_MPG,
+  FTYPE_MOV,
+  FTYPE_MP4,
+  FTYPE_AVI,
+  FTYPE_FLV,
+  FTYPE_WMV,
   FTYPE_UNKNOWN,
   FTYPE_COUNT
 } FileType;
@@ -124,6 +136,14 @@ typedef struct {
   int grid_x, grid_y;          // offset to center the grid
   int scroll_y;                // scroll offset in pixels
   int max_scroll_y;
+  int fs_first_file;            // shared file-list position in views 2 and 6
+  int fs_visible_files;
+  SDL_Rect fs_panel_rect;
+  SDL_Rect fs_scroll_track;
+  SDL_Rect fs_scroll_thumb;
+  bool fs_scroll_dragging;
+  int fs_drag_offset;
+  double fs_wheel_rows;
 
   SDL_Window *window;
   SDL_Renderer *renderer;
@@ -140,10 +160,11 @@ typedef struct {
   TextTexture frame_text[8];
   TextTexture disk_text;
   TextTexture filesystem_text;
+  TextTexture fs_range_text;
+  char fs_range_label[64];
   TextTexture tooltip_text;
   int tooltip_block;
   BlockLabelCacheEntry block_label_cache[BLOCK_LABEL_CACHE_SIZE];
-  uint32_t draw_seed;
 
   int hover_block;
   bool dirty;
@@ -169,6 +190,18 @@ static const SDL_Color type_colors[FTYPE_COUNT] = {
     [FTYPE_MP3] = {46, 139, 87, 255},        // sea green
     [FTYPE_PDF] = {220, 20, 60, 255},        // crimson
     [FTYPE_ABC] = {218, 165, 32, 255},       // goldenrod
+    [FTYPE_HTML] = {110, 190, 190, 255},
+    [FTYPE_DOC] = {125, 160, 220, 255},
+    [FTYPE_XLS] = {120, 190, 130, 255},
+    [FTYPE_TXT] = {195, 195, 180, 255},
+    [FTYPE_MBOX] = {210, 175, 115, 255},
+    [FTYPE_EXE] = {220, 145, 100, 255},
+    [FTYPE_MPG] = {160, 185, 120, 255},
+    [FTYPE_MOV] = {125, 185, 210, 255},
+    [FTYPE_MP4] = {180, 140, 205, 255},
+    [FTYPE_AVI] = {110, 185, 165, 255},
+    [FTYPE_FLV] = {215, 140, 155, 255},
+    [FTYPE_WMV] = {150, 165, 220, 255},
     [FTYPE_UNKNOWN] = {112, 128, 144, 255},  // slate gray
 };
 
@@ -176,6 +209,9 @@ static const SDL_Color type_colors[FTYPE_COUNT] = {
 static const char *type_labels[] = {
     [FTYPE_PNG] = "PNG", [FTYPE_JPG] = "JPG", [FTYPE_GIF] = "GIF", [FTYPE_ZIP] = "ZIP", [FTYPE_ELF] = "ELF",
     [FTYPE_RAR] = "RAR", [FTYPE_MP3] = "MP3", [FTYPE_PDF] = "PDF", [FTYPE_ABC] = "ABC", [FTYPE_UNKNOWN] = "???",
+    [FTYPE_HTML] = "HTML", [FTYPE_DOC] = "DOC", [FTYPE_XLS] = "XLS", [FTYPE_TXT] = "TXT",
+    [FTYPE_MBOX] = "MBOX", [FTYPE_EXE] = "EXE", [FTYPE_MPG] = "MPG", [FTYPE_MOV] = "MOV",
+    [FTYPE_MP4] = "MP4", [FTYPE_AVI] = "AVI", [FTYPE_FLV] = "FLV", [FTYPE_WMV] = "WMV",
 };
 
 // frame titles for the 8 demo modes
@@ -199,6 +235,7 @@ static void diskviz_logo(void);
 static void usage(void);
 static bool is_visual_type(FileType ft);
 static FileType classify_filetype(const char *path);
+static SDL_Color file_color(int file);
 static char *trim(char *s);
 static void *oa_int_cp(const void *p);
 static void oa_int_free(void **p);
@@ -219,12 +256,15 @@ static void visible_block_range(AppState *st, int *first, int *last);
 static void render_hf_marker(AppState *st, SDL_Rect *dst, bool header);
 static void render_tooltip(AppState *st, int mx, int my);
 static void render_block(AppState *st, int idx, SDL_Rect *dst);
+static void render_type_label(AppState *st, FileType type, const SDL_Rect *box);
 static void render_title(AppState *st);
 static void render_frame_indicator(AppState *st);
 static void render_cards(AppState *st, bool show_overlay, bool fragmented);
 static void render_linear(AppState *st, bool highlight_hf);
 static void render_jigsaw(AppState *st, bool highlight_hf);
-static void render_fs_grid(AppState *st);
+static void render_fs_grid(AppState *st, bool fragmented);
+static void set_fs_first_file(AppState *st, int64_t first);
+static bool handle_fs_scroll_event(AppState *st, const SDL_Event *event);
 static void render_view(AppState *st);
 static void begin_transition(AppState *st, int new_mode);
 
@@ -397,7 +437,60 @@ static FileType classify_filetype(const char *path) {
   if (! strcasecmp(dot, "abc")) {
     return FTYPE_ABC;
   }
+  if (! strcasecmp(dot, "html") || ! strcasecmp(dot, "htm")) {
+    return FTYPE_HTML;
+  }
+  if (! strcasecmp(dot, "doc")) {
+    return FTYPE_DOC;
+  }
+  if (! strcasecmp(dot, "xls")) {
+    return FTYPE_XLS;
+  }
+  if (! strcasecmp(dot, "txt")) {
+    return FTYPE_TXT;
+  }
+  if (! strcasecmp(dot, "mbox")) {
+    return FTYPE_MBOX;
+  }
+  if (! strcasecmp(dot, "exe")) {
+    return FTYPE_EXE;
+  }
+  if (! strcasecmp(dot, "mpg") || ! strcasecmp(dot, "mpeg")) {
+    return FTYPE_MPG;
+  }
+  if (! strcasecmp(dot, "mov")) {
+    return FTYPE_MOV;
+  }
+  if (! strcasecmp(dot, "mp4")) {
+    return FTYPE_MP4;
+  }
+  if (! strcasecmp(dot, "avi")) {
+    return FTYPE_AVI;
+  }
+  if (! strcasecmp(dot, "flv")) {
+    return FTYPE_FLV;
+  }
+  if (! strcasecmp(dot, "wmv")) {
+    return FTYPE_WMV;
+  }
   return FTYPE_UNKNOWN;
+}
+
+
+// use the same distinct file color for ownership borders and connectors.
+static SDL_Color file_color(int file) {
+  double hue = fmod(file * 0.61803398875, 1.0) * 6;
+  int sector = (int)hue;
+  Uint8 rising = (Uint8)(80 + 160 * (hue - sector));
+  Uint8 falling = (Uint8)(240 - 160 * (hue - sector));
+  switch (sector) {
+  case 0: return (SDL_Color){240, rising, 80, 255};
+  case 1: return (SDL_Color){falling, 240, 80, 255};
+  case 2: return (SDL_Color){80, 240, rising, 255};
+  case 3: return (SDL_Color){80, falling, 240, 255};
+  case 4: return (SDL_Color){rising, 80, 240, 255};
+  default: return (SDL_Color){240, 80, falling, 255};
+  }
 }
 
 
@@ -645,6 +738,9 @@ static bool parse_keyfile(const char *path, AppState *st) {
     else if (! strcmp(ts, "RANDOM")) {
       btype = BTYPE_RANDOM;
     }
+    else if (! strcmp(ts, "UNMAPPED")) {
+      btype = BTYPE_UNMAPPED;
+    }
     else {
       continue;
     }
@@ -685,7 +781,7 @@ static bool parse_keyfile(const char *path, AppState *st) {
 
     tmp[count].type = btype;
     tmp[count].file_id = file_id;
-    tmp[count].file_block = (btype == BTYPE_ZERO || btype == BTYPE_RANDOM) ? -1 : file_block;
+    tmp[count].file_block = file_id < 0 ? -1 : file_block;
     tmp[count].disk_block = disk_block;
 
     if (disk_block > max_disk_block) {
@@ -742,7 +838,7 @@ static bool parse_keyfile(const char *path, AppState *st) {
   free(tmp);
 
   // count zero and random blocks
-  int zero_count = 0, random_count = 0;
+  int zero_count = 0, random_count = 0, unmapped_count = 0;
   for (int i = 0; i < st->total_blocks; i++) {
     if (st->blocks[i].type == BTYPE_ZERO) {
       zero_count++;
@@ -750,10 +846,13 @@ static bool parse_keyfile(const char *path, AppState *st) {
     else if (st->blocks[i].type == BTYPE_RANDOM) {
       random_count++;
     }
+    else if (st->blocks[i].type == BTYPE_UNMAPPED) {
+      unmapped_count++;
+    }
   }
 
-  printf("Parsed %d disk blocks, %d unique files, %d zero blocks, %d random blocks, blocksize=%d.\n", st->total_blocks,
-         st->num_files, zero_count, random_count, st->blocksize);
+  printf("Parsed %d disk blocks, %d unique files, %d zero blocks, %d random blocks, %d unmapped blocks, blocksize=%d.\n", st->total_blocks,
+         st->num_files, zero_count, random_count, unmapped_count, st->blocksize);
   return true;
 }
 
@@ -801,13 +900,13 @@ static void load_visual_files(AppState *st) {
     }
 
     // compute 2D tile grid: arrange N blocks into a grid that respects image aspect ratio
-    int n = f->total_blocks;
+    double n = (double)st->index.max_file_block[i] + 1;
     double img_aspect = (double)f->img_w / f->img_h;
     f->tile_cols = (int)ceil(sqrt((double)n * img_aspect));
     if (f->tile_cols < 1) {
       f->tile_cols = 1;
     }
-    f->tile_rows = (n + f->tile_cols - 1) / f->tile_cols;
+    f->tile_rows = (int)ceil(n / f->tile_cols);
     f->tile_w = f->img_w / f->tile_cols;
     f->tile_h = f->img_h / f->tile_rows;
     if (f->tile_w < 1) {
@@ -852,7 +951,6 @@ static void create_noise_texture(AppState *st) {
 
   st->noise_tex = SDL_CreateTextureFromSurface(st->renderer, surf);
   SDL_FreeSurface(surf);
-  st->draw_seed = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
 }
 
 
@@ -907,6 +1005,7 @@ static void destroy_text_caches(AppState *st) {
   }
   destroy_text_texture(&st->disk_text);
   destroy_text_texture(&st->filesystem_text);
+  destroy_text_texture(&st->fs_range_text);
   destroy_text_texture(&st->tooltip_text);
   for (int i = 0; i < BLOCK_LABEL_CACHE_SIZE; i++) {
     destroy_text_texture(&st->block_label_cache[i].text);
@@ -1122,6 +1221,9 @@ static void render_tooltip(AppState *st, int mx, int my) {
   else if (b->type == BTYPE_RANDOM) {
     snprintf(tip, sizeof(tip), "Disk block %d: RANDOM fill", b->disk_block);
   }
+  else if (b->type == BTYPE_UNMAPPED) {
+    snprintf(tip, sizeof(tip), "Disk block %d: no unique reference-file mapping", b->disk_block);
+  }
   else {
     FileInfo *f = &st->files[b->file_id];
     const char *tname = (b->type == BTYPE_HEADER) ? "HEADER" : "FILE";
@@ -1191,6 +1293,12 @@ static void render_tooltip(AppState *st, int mx, int my) {
 
 static void render_block(AppState *st, int idx, SDL_Rect *dst) {
   DiskBlock *b = &st->blocks[idx];
+
+  if (b->type == BTYPE_UNMAPPED) {
+    SDL_SetRenderDrawColor(st->renderer, 25, 25, 35, 255);
+    SDL_RenderFillRect(st->renderer, dst);
+    return;
+  }
 
   if (b->type == BTYPE_ZERO) {
     // dark background filled with repeating "0"s
@@ -1293,6 +1401,35 @@ static void render_block(AppState *st, int idx, SDL_Rect *dst) {
       }
     }
   }
+}
+
+
+// -------------------------------------------------------------------
+// render_type_label: fit a centered type label inside a file box
+// -------------------------------------------------------------------
+static void render_type_label(AppState *st, FileType type, const SDL_Rect *box) {
+  TTF_Font *font = st->font_title ? st->font_title : st->font_label;
+  if (! font || box->w < 12 || box->h < 8) {
+    return;
+  }
+
+  SDL_Color black = {0, 0, 0, 255};
+  TextTexture *text = &st->type_text[type];
+  if (! ensure_text_texture(st, text, font, type_labels[type], black)) {
+    return;
+  }
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+  SDL_SetTextureScaleMode(text->texture, SDL_ScaleModeLinear);
+#endif
+
+  // leave five percent padding on each side and preserve the text's aspect.
+  double scale = fmin(box->w * 0.9 / text->width,
+                      box->h * 0.9 / text->height);
+  int width = (int)(text->width * scale);
+  int height = (int)(text->height * scale);
+  SDL_Rect label = {box->x + (box->w - width) / 2,
+                    box->y + (box->h - height) / 2, width, height};
+  SDL_RenderCopy(st->renderer, text->texture, NULL, &label);
 }
 
 
@@ -1572,6 +1709,7 @@ static void render_cards(AppState *st, bool show_overlay, bool fragmented) {
       else {
         SDL_SetRenderDrawColor(st->renderer, clr.r, clr.g, clr.b, 255);
         SDL_RenderFillRect(st->renderer, &card_rect);
+        render_type_label(st, f->ftype, &card_rect);
       }
       // border
       SDL_SetRenderDrawColor(st->renderer, 20, 20, 30, 255);
@@ -1621,20 +1759,7 @@ static void render_cards(AppState *st, bool show_overlay, bool fragmented) {
         SDL_SetRenderDrawColor(st->renderer, clr.r, clr.g, clr.b, 255);
         SDL_RenderFillRect(st->renderer, &icon);
 
-        // type label centered in icon
-        if (st->font_label) {
-          SDL_Color black = {0, 0, 0, 255};
-          TextTexture *text = &st->type_text[f->ftype];
-          if (ensure_text_texture(st, text, st->font_label,
-                                  type_labels[f->ftype], black)) {
-            SDL_Rect tdst = {sx + img_pad +
-                                 (img_area_w - text->width) / 2,
-                             sy + img_pad +
-                                 (img_area_h - text->height) / 2,
-                             text->width, text->height};
-            SDL_RenderCopy(st->renderer, text->texture, NULL, &tdst);
-          }
-        }
+        render_type_label(st, f->ftype, &icon);
       }
 
       // filename label below image
@@ -1695,7 +1820,7 @@ static void render_cards(AppState *st, bool show_overlay, bool fragmented) {
       }
       else if (file != run_file) {
         if (run_file >= 0 && run_file < nfiles) {
-          SDL_Color color = type_colors[st->files[run_file].ftype];
+          SDL_Color color = file_color(run_file);
           SDL_SetRenderDrawColor(st->renderer, color.r, color.g, color.b,
                                  240);
         }
@@ -1724,15 +1849,8 @@ static void render_cards(AppState *st, bool show_overlay, bool fragmented) {
 
     // Draw segment-based connector lines from cards to disk.
     // Vivid unique color per file, bold. Capped at 12 segments per file.
-    static const SDL_Color vp[] = {
-      {255, 0, 0, 255}, {0, 80, 255, 255}, {255, 255, 0, 255},
-      {255, 0, 255, 255}, {0, 220, 0, 255}, {255, 120, 0, 255},
-      {220, 0, 120, 255}, {120, 0, 255, 255}, {0, 200, 200, 255},
-      {255, 0, 120, 255}, {160, 255, 0, 255}, {255, 180, 0, 255},
-    };
-    int vp_size = (int)(sizeof(vp) / sizeof(vp[0]));
     for (int fi = 0; fi < displayed_files; fi++) {
-      SDL_Color vc = vp[fi % vp_size];
+      SDL_Color vc = file_color(fi);
       SDL_SetRenderDrawColor(st->renderer, vc.r, vc.g, vc.b, 255);
       int row = fi / cols;
       int col = fi % cols;
@@ -1880,46 +1998,146 @@ static void render_linear(AppState *st, bool highlight_hf) {
 }
 
 
-static int greatest_common_divisor(int left, int right) {
-  while (right != 0) {
-    int remainder = left % right;
-    left = right;
-    right = remainder;
+// clamp the file-list position without changing the disk's scroll or layout.
+static void set_fs_first_file(AppState *st, int64_t first) {
+  int maximum = st->num_files - st->fs_visible_files;
+  if (maximum < 0) {
+    maximum = 0;
   }
-  return left;
+  if (first < 0) {
+    first = 0;
+  }
+  if (first > maximum) {
+    first = maximum;
+  }
+  if (st->fs_first_file != first) {
+    st->fs_first_file = (int)first;
+    st->dirty = true;
+  }
 }
 
 
-static int permutation_stride(int count, uint32_t seed) {
-  if (count <= 1) {
-    return 1;
+// handle file-panel input in renderer coordinates, including HiDPI windows.
+static bool handle_fs_scroll_event(AppState *st, const SDL_Event *event) {
+  if (event->type == SDL_WINDOWEVENT &&
+      (event->window.event == SDL_WINDOWEVENT_RESIZED ||
+       event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+       event->window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+       event->window.event == SDL_WINDOWEVENT_LEAVE)) {
+    st->fs_scroll_dragging = false;
   }
-  int stride = (int)(seed % (uint32_t)count);
-  if (stride == 0) {
-    stride = 1;
+  if ((st->view_mode != 1 && st->view_mode != 5) || st->fs_visible_files <= 0) {
+    return false;
   }
-  while (greatest_common_divisor(stride, count) != 1) {
-    stride++;
-    if (stride == count) {
-      stride = 1;
+  if (event->type == SDL_MOUSEBUTTONUP && event->button.button == SDL_BUTTON_LEFT) {
+    bool dragging = st->fs_scroll_dragging;
+    st->fs_scroll_dragging = false;
+    return dragging;
+  }
+
+  int x, y;
+  if (event->type == SDL_MOUSEWHEEL) {
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+    x = event->wheel.mouseX;
+    y = event->wheel.mouseY;
+#else
+    SDL_GetMouseState(&x, &y);
+#endif
+  }
+  else if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT) {
+    x = event->button.x;
+    y = event->button.y;
+  }
+  else if (event->type == SDL_MOUSEMOTION && st->fs_scroll_dragging) {
+    x = event->motion.x;
+    y = event->motion.y;
+  }
+  else {
+    return false;
+  }
+  int ww, wh, rw, rh;
+  SDL_GetWindowSize(st->window, &ww, &wh);
+  SDL_GetRendererOutputSize(st->renderer, &rw, &rh);
+  if (ww <= 0 || wh <= 0) {
+    return false;
+  }
+  SDL_Point point = {(int)((int64_t)x * rw / ww), (int)((int64_t)y * rh / wh)};
+
+  if (event->type == SDL_MOUSEWHEEL) {
+    if (! SDL_PointInRect(&point, &st->fs_panel_rect)) {
+      return false;
     }
+    double amount = event->wheel.y;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (event->wheel.preciseY != 0) {
+      amount = event->wheel.preciseY;
+    }
+#endif
+    if (! isfinite(amount)) {
+      return false;
+    }
+    if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+      amount = -amount;
+    }
+    double rows = st->fs_wheel_rows - amount * 3;
+    if (rows > st->num_files) {
+      rows = st->num_files;
+    }
+    if (rows < -st->num_files) {
+      rows = -st->num_files;
+    }
+    int64_t delta = (int64_t)rows;
+    st->fs_wheel_rows = rows - delta;
+    set_fs_first_file(st, (int64_t)st->fs_first_file + delta);
+    return true;
   }
-  return stride;
+  if (event->type == SDL_MOUSEBUTTONDOWN) {
+    if (! SDL_PointInRect(&point, &st->fs_scroll_track)) {
+      return false;
+    }
+    st->fs_wheel_rows = 0;
+    if (SDL_PointInRect(&point, &st->fs_scroll_thumb)) {
+      st->fs_scroll_dragging = true;
+      st->fs_drag_offset = point.y - st->fs_scroll_thumb.y;
+    }
+    else {
+      int direction = point.y < st->fs_scroll_thumb.y ? -1 : 1;
+      set_fs_first_file(st, (int64_t)st->fs_first_file +
+                            (int64_t)direction * st->fs_visible_files);
+    }
+    return true;
+  }
+
+  int travel = st->fs_scroll_track.h - st->fs_scroll_thumb.h;
+  if (travel > 0) {
+    int64_t offset = (int64_t)point.y - st->fs_drag_offset - st->fs_scroll_track.y;
+    if (offset < 0) {
+      offset = 0;
+    }
+    if (offset > travel) {
+      offset = travel;
+    }
+    set_fs_first_file(st, offset * (st->num_files - st->fs_visible_files) / travel);
+  }
+  return true;
 }
 
 
 // -------------------------------------------------------------------
-// render_fs_grid: frame 5 — fragmented filesystem view
+// render_fs_grid: frames 1, 5 — filesystem views
 // Left: jigsaw grid (~70% width, same layout as frame 7).
-// Right: file cards (thumbnails/icons + labels) with arrows to blocks.
-// Shows the filesystem's job of tracking scattered blocks.
+// Right: scrollable file cards with connections to their blocks.
 // -------------------------------------------------------------------
-static void render_fs_grid(AppState *st) {
+static void render_fs_grid(AppState *st, bool fragmented) {
   int win_w, win_h;
   SDL_GetRendererOutputSize(st->renderer, &win_w, &win_h);
 
   SDL_SetRenderDrawColor(st->renderer, 12, 12, 22, 255);
   SDL_RenderClear(st->renderer);
+  st->fs_visible_files = 0;
+  st->fs_panel_rect = (SDL_Rect){0};
+  st->fs_scroll_track = (SDL_Rect){0};
+  st->fs_scroll_thumb = (SDL_Rect){0};
 
   if (win_w < 96 ||
       win_h < TITLE_AREA_HEIGHT + FRAME_AREA_HEIGHT + 24) {
@@ -1975,11 +2193,14 @@ static void render_fs_grid(AppState *st) {
   int gcw = grid_w / gcols;
   int gch = grid_h / grows;
 
-  // render the disk-order overview and its filesystem ownership borders.
+  // render grouped or actual disk order with filesystem ownership borders.
   SDL_SetRenderDrawBlendMode(st->renderer, SDL_BLENDMODE_BLEND);
   for (int slot = 0; slot < display_blocks; slot++) {
     int64_t representative = (int64_t)(slot + 1) * block_step - 1;
     int disk_block = representative < tb ? (int)representative : tb - 1;
+    if (! fragmented) {
+      disk_block = st->index.linear_map[disk_block];
+    }
     int row = slot / gcols;
     int col = slot % gcols;
     int bx = grid_left + col * gcw;
@@ -1989,7 +2210,7 @@ static void render_fs_grid(AppState *st) {
 
     int file = st->blocks[disk_block].file_id;
     if (file >= 0 && file < nfiles) {
-      SDL_Color color = type_colors[st->files[file].ftype];
+      SDL_Color color = file_color(file);
       SDL_SetRenderDrawColor(st->renderer, color.r, color.g, color.b, 220);
       SDL_RenderDrawRect(st->renderer, &dst);
       if (gcw > 2 && gch > 2) {
@@ -2002,6 +2223,7 @@ static void render_fs_grid(AppState *st) {
   // Right panel: dark background with border
   SDL_SetRenderDrawColor(st->renderer, 24, 24, 36, 255);
   SDL_Rect panel_bg = {panel_x, grid_top, panel_w, grid_h};
+  st->fs_panel_rect = panel_bg;
   SDL_RenderFillRect(st->renderer, &panel_bg);
   SDL_SetRenderDrawColor(st->renderer, 60, 60, 80, 255);
   SDL_RenderDrawRect(st->renderer, &panel_bg);
@@ -2027,9 +2249,10 @@ static void render_fs_grid(AppState *st) {
 
   // File cards inside the panel — evenly spaced with visible gaps
   int card_top = grid_top + fs_label_h + 4;
-  int card_area_h = grid_h - fs_label_h - 8;
+  int range_h = 24;
+  int card_area_h = grid_h - fs_label_h - 8 - range_h;
   if (card_area_h < 24) {
-    card_area_h = 24;
+    return;
   }
   int card_side_pad = 8;
   int card_w = panel_w - card_side_pad * 2;
@@ -2045,7 +2268,7 @@ static void render_fs_grid(AppState *st) {
                      : 0;
   if (card_pad < 4) card_pad = 4;
 
-  // center cards when they fit and omit only cards that were already offscreen.
+  // center short lists; longer lists show a movable range of complete rows.
   int64_t total_cards_h = total_cards_h_raw +
                           (int64_t)(nfiles - 1) * card_pad;
   int card_start_y = card_top;
@@ -2062,9 +2285,31 @@ static void render_fs_grid(AppState *st) {
       visible_files = nfiles;
     }
   }
+  st->fs_visible_files = visible_files;
+  set_fs_first_file(st, st->fs_first_file);
+
+  if (visible_files < nfiles) {
+    card_w -= 16;
+    st->fs_scroll_track = (SDL_Rect){panel_x + panel_w - 14, card_top, 8, card_area_h};
+    int thumb_h = (int)((int64_t)card_area_h * visible_files / nfiles);
+    if (thumb_h < 24) {
+      thumb_h = 24;
+    }
+    int thumb_y = card_top + (int)((int64_t)st->fs_first_file *
+                                   (card_area_h - thumb_h) / (nfiles - visible_files));
+    st->fs_scroll_thumb = (SDL_Rect){st->fs_scroll_track.x, thumb_y, 8, thumb_h};
+    SDL_SetRenderDrawColor(st->renderer, 45, 45, 60, 255);
+    SDL_RenderFillRect(st->renderer, &st->fs_scroll_track);
+    SDL_SetRenderDrawColor(st->renderer, 160, 165, 185, 255);
+    SDL_RenderFillRect(st->renderer, &st->fs_scroll_thumb);
+  }
+  if (card_w < 16) {
+    st->fs_visible_files = 0;
+    return;
+  }
 
   for (int i = 0; i < visible_files; i++) {
-    FileInfo *f = &st->files[i];
+    FileInfo *f = &st->files[st->fs_first_file + i];
     int cx = panel_x + card_side_pad;
     int cy = card_start_y + i * (card_h + card_pad);
 
@@ -2080,6 +2325,9 @@ static void render_fs_grid(AppState *st) {
     // thumbnail or type icon on the left side of the card
     int img_pad = 4;
     int img_size = card_h - img_pad * 2;
+    if (img_size > card_w - img_pad * 2) {
+      img_size = card_w - img_pad * 2;
+    }
     if (img_size < 8) img_size = 8;
 
     if (is_visual_type(f->ftype) && f->texture) {
@@ -2104,18 +2352,7 @@ static void render_fs_grid(AppState *st) {
       SDL_Rect icon = {cx + img_pad, cy + img_pad, img_size, img_size};
       SDL_SetRenderDrawColor(st->renderer, clr.r, clr.g, clr.b, 255);
       SDL_RenderFillRect(st->renderer, &icon);
-      // type label centered
-      if (st->font_label) {
-        SDL_Color black = {0, 0, 0, 255};
-        TextTexture *text = &st->type_text[f->ftype];
-        if (ensure_text_texture(st, text, st->font_label,
-                                type_labels[f->ftype], black)) {
-          SDL_Rect label = {icon.x + (icon.w - text->width) / 2,
-                            icon.y + (icon.h - text->height) / 2,
-                            text->width, text->height};
-          SDL_RenderCopy(st->renderer, text->texture, NULL, &label);
-        }
-      }
+      render_type_label(st, f->ftype, &icon);
     }
 
     // filename label to the right of the thumbnail (use medium font)
@@ -2129,6 +2366,9 @@ static void render_fs_grid(AppState *st) {
         int th = f->panel_name.height;
         int label_x = cx + img_pad + img_size + 8;
         int max_tw = card_w - img_size - img_pad * 2 - 12;
+        if (max_tw <= 0) {
+          continue;
+        }
         if (tw > max_tw && max_tw > 0) {
           th = th * max_tw / tw;
           tw = max_tw;
@@ -2139,50 +2379,50 @@ static void render_fs_grid(AppState *st) {
     }
   }
 
-  // Draw a line from the filesystem card to EVERY block belonging to that file.
-  // Each file gets a vivid, high-contrast color so lines pop.
+  // connect each grouped file's start, or its bounded actual fragment starts.
   SDL_SetRenderDrawBlendMode(st->renderer, SDL_BLENDMODE_BLEND);
-
-  static const SDL_Color vivid_palette[] = {
-    {255, 0, 0, 240},      // red
-    {0, 80, 255, 240},     // blue
-    {255, 255, 0, 240},    // yellow
-    {255, 0, 255, 240},    // magenta
-    {0, 220, 0, 240},      // green
-    {255, 120, 0, 240},    // orange
-    {220, 0, 120, 240},    // crimson
-    {120, 0, 255, 240},    // violet
-    {0, 200, 200, 240},    // teal
-    {255, 0, 120, 240},    // hot pink
-    {160, 255, 0, 240},    // lime
-    {255, 180, 0, 240},    // amber
-  };
-  int palette_size = (int)(sizeof(vivid_palette) / sizeof(vivid_palette[0]));
-
-  // use a stable permutation so redraws do not allocate, shuffle, or flicker.
-  int stride = permutation_stride(display_blocks, st->draw_seed);
-  int slot = (int)(st->draw_seed % (uint32_t)display_blocks);
-  for (int count = 0; count < display_blocks; count++) {
-    int64_t representative = (int64_t)(slot + 1) * block_step - 1;
-    int disk_block = representative < tb ? (int)representative : tb - 1;
-    int file = st->blocks[disk_block].file_id;
-    if (file >= 0 && file < visible_files) {
-      SDL_Color color = vivid_palette[file % palette_size];
-      SDL_SetRenderDrawColor(st->renderer, color.r, color.g, color.b,
-                             color.a);
+  for (int i = 0; i < visible_files; i++) {
+    int file = st->fs_first_file + i;
+    if (! fragmented && st->index.file_start[file] < 0) {
+      continue;
+    }
+    SDL_Color color = file_color(file);
+    SDL_SetRenderDrawColor(st->renderer, color.r, color.g, color.b, 150);
+    int first_segment = fragmented ? st->index.segment_offsets[file] : 0;
+    int last_segment = fragmented ? st->index.segment_offsets[file + 1] : 1;
+    for (int segment = first_segment; segment < last_segment; segment++) {
+      int position = fragmented ? st->index.segment_starts[segment]
+                                : st->index.file_start[file];
+      int slot = position / block_step;
       int row = slot / gcols;
       int col = slot % gcols;
       int x1 = panel_x;
-      int y1 = card_start_y + file * (card_h + card_pad) + card_h / 2;
+      int y1 = card_start_y + i * (card_h + card_pad) + card_h / 2;
       int x2 = grid_left + col * gcw + gcw / 2;
       int y2 = grid_top + row * gch + gch / 2;
       SDL_RenderDrawLine(st->renderer, x1, y1, x2, y2);
-      SDL_RenderDrawLine(st->renderer, x1, y1 + 1, x2, y2 + 1);
     }
-    slot += stride;
-    if (slot >= display_blocks) {
-      slot -= display_blocks;
+  }
+
+  char range[sizeof(st->fs_range_label)];
+  snprintf(range, sizeof(range), "Files %d-%d of %d", st->fs_first_file + 1,
+           st->fs_first_file + visible_files, nfiles);
+  if (strcmp(range, st->fs_range_label)) {
+    destroy_text_texture(&st->fs_range_text);
+    snprintf(st->fs_range_label, sizeof(st->fs_range_label), "%s", range);
+  }
+  SDL_Color range_color = {180, 180, 200, 255};
+  if (ensure_text_texture(st, &st->fs_range_text, st->font_tooltip, range, range_color)) {
+    int width = st->fs_range_text.width;
+    int height = st->fs_range_text.height;
+    if (width > panel_w - 16) {
+      height = height * (panel_w - 16) / width;
+      width = panel_w - 16;
     }
+    SDL_Rect label = {panel_x + (panel_w - width) / 2,
+                      grid_top + grid_h - range_h + (range_h - height) / 2,
+                      width, height};
+    SDL_RenderCopy(st->renderer, st->fs_range_text.texture, NULL, &label);
   }
 }
 
@@ -2238,7 +2478,7 @@ static void render_view(AppState *st) {
     render_cards(st, false, false);
     break;
   case 1:
-    render_cards(st, true, false);
+    render_fs_grid(st, false);
     break;
   case 2:
     render_linear(st, false);
@@ -2250,7 +2490,7 @@ static void render_view(AppState *st) {
     render_cards(st, false, true);
     break;
   case 5:
-    render_fs_grid(st);
+    render_fs_grid(st, true);
     break;
   case 6:
     render_jigsaw(st, false);
@@ -2274,6 +2514,7 @@ static void begin_transition(AppState *st, int new_mode) {
   if (new_mode == st->view_mode) {
     return;
   }
+  st->fs_scroll_dragging = false;
 
   int win_w, win_h;
   SDL_GetRendererOutputSize(st->renderer, &win_w, &win_h);
@@ -2464,6 +2705,10 @@ int main(int argc, char *argv[]) {
     }
 
     while (SDL_PollEvent(&ev)) {
+      if (handle_fs_scroll_event(&st, &ev)) {
+        need_render = true;
+        continue;
+      }
       switch (ev.type) {
       case SDL_QUIT:
         quit = true;

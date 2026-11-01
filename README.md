@@ -119,6 +119,19 @@ To build scalpel3, issue the following command:
 
 $ ./init_scalpel3.sh
 
+Setup asks once before installing or updating dependencies. After approval,
+routine package confirmations are disabled; `sudo` may still request your password.
+Use `./init_scalpel3.sh --yes` for unattended setup with authorization already arranged.
+Read-only `--check-onnx` does not require confirmation.
+
+The setup script installs FAAD2 for AAC-LC audio validation in MOV/MP4 files.
+It checks that the decoder reports encoded channel counts accurately. If the
+packaged library cannot do this, setup builds pinned FAAD2 2.11.4 privately and
+links it statically, without replacing package-manager libraries.
+For manual builds, `configure --with-faad=yes` requires its headers and library;
+automatic detection otherwise warns if AAC checking is unavailable. Unsupported
+audio profiles retain conservative recovery rather than being treated as checked.
+
 On Linux, the script checks the C/C++ ONNX Runtime libraries with a small inference test.
 It keeps a working CUDA 12 or 13 installation rather than replacing shared GPU libraries.
 If GPU acceleration is unavailable, it clearly reports CPU mode and the steps needed to
@@ -150,6 +163,15 @@ fast machine.
 
 To generate and display the small disk visualization example, run `TESTS/cmdline.diskviz` from the
 `src` directory.
+
+For an interactive visualization of the DFRWS challenges, run
+`TESTS/cmdline.diskviz.dfrws2006` or `TESTS/cmdline.diskviz.dfrws2007`.
+Each opens the actual-image key once: views 1-4 group the mapped file blocks
+contiguously, and views 5-8 show their real
+disk order. Only complete files are mapped; other sectors are dark.
+The 2007 script uses the official sector layout and downloads missing inputs.
+Generated keys and previews stay in `SCALPEL3_DATA/WORK`.
+See the DFRWS instructions below for mapping limitations.
 
 To run the DFRWS carving challenges, use `TESTS/cmdline.dfrws2006` or `TESTS/cmdline.dfrws2007`.
 The scripts download missing images, run the toolchain, and check the recovered files. See

@@ -49,6 +49,31 @@
 #include <uuid/uuid.h>
 
 static void usage(void);
+static void scalpel3_ctl_logo(void);
+
+
+// display the controller logo without adding output to redirected IPC reports.
+//
+static void scalpel3_ctl_logo(void) {
+
+  static const char *logo[] = {
+      "   _____  ______ ___     __     ____   ______ __    _____         ______ ______ __",
+      "  / ___/ / ____//   |   / /    / __ \\ / ____// /   |__  /        / ____//_  __// /",
+      "  \\__ \\ / /    / /| |  / /    / /_/ // __/  / /     /_ < ______ / /      / /  / /",
+      " ___/ // /___ / ___ | / /___ / ____// /___ / /___ ___/ //_____// /___   / /  / /___",
+      "/____/ \\____//_/  |_|/_____//_/    /_____//_____//____/        \\____/  /_/  /_____/"};
+
+  if (! isatty(STDOUT_FILENO) || get_terminal_width() < 90) {
+    return;
+  }
+
+  fprintf(stdout, "\n\n%s .......................................................................................\n.%87s.\n", BLACK, "");
+  for (size_t i = 0; i < sizeof(logo) / sizeof(logo[0]); i++) {
+    fprintf(stdout, "%s.  %s%s%-83s%s  .\n", BLACK, BOLD, LOGOP, logo[i], BLACK);
+  }
+  fprintf(stdout, ".%87s.\n .......................................................................................\n\n", "");
+  fflush(stdout);
+}
 
 // describe how to use scalpel3-ctl
 static void usage(void) {
@@ -126,6 +151,12 @@ int main(int argc, char *argv[]) {
   uuid_string_t clone_textuuid;
 
   Blockmap *b;
+
+#if DISABLE_COLOR > 0
+  DISABLE_ALL_COLOR;
+#endif
+
+  scalpel3_ctl_logo();
 
   // default IPC endpoint
   snprintf(server.sun_path, sizeof(server.sun_path), "scalpel-output/.scalpel3IPC");

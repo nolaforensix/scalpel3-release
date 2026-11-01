@@ -1746,13 +1746,7 @@ int main(int argc, char *argv[]) {
 
   // this has to happen after init of scalpel_state
   if (! scalpel_state.disable_backtrace) {
-    // initialize backtrace and register the handler for fatal signals
-    bt_state = backtrace_create_state(NULL, 0, bt_error_callback, NULL);
-    signal(SIGSEGV, sigsegv_signal_handler);
-    signal(SIGBUS, sigsegv_signal_handler);
-    signal(SIGILL, sigsegv_signal_handler);
-    signal(SIGFPE, sigsegv_signal_handler);
-    signal(SIGABRT, sigsegv_signal_handler);
+    initialize_crash_reporting();
   }
 
   // Follow image symlinks so window validation uses the actual image size.
@@ -1790,6 +1784,7 @@ int main(int argc, char *argv[]) {
   lock_output_directory();
 
   initialize_AI(scalpel3_home);
+  restore_crash_handlers("AI initialization");
 
   lock_fprintf(stdout, "Initialized scalpel state.\n");
 
@@ -1798,6 +1793,9 @@ int main(int argc, char *argv[]) {
   // set up the timestamped output directory, which will contain carved files
   lock_fprintf(stdout, "Setting up invocation output directory.\n");
   init_output_directory();
+  if (! scalpel_state.disable_backtrace) {
+    set_crash_report_directory(scalpel_state.output_directory);
+  }
 
   // remove IPC endpoint file if it exists
   snprintf(sockname, PATH_MAX, "%s/.scalpel3IPC", scalpel_state.base_output_directory);

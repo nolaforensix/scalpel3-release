@@ -35,6 +35,7 @@
 #include <openssl/evp.h>
 #include <onnxruntime_c_api.h>
 #include <poll.h>
+#include "promising_output.h"
 
 // track header/footer patterns that require thread-based searching
 typedef struct ThreadSearchPattern {
@@ -112,6 +113,8 @@ static OutputTypeDirectory *output_type_directories;
 static char output_type_root[PATH_MAX];
 static pthread_mutex_t output_type_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static bool promising_canonical_path(CarveInfo *candidate, const char *type, const char *hash,
+                                     const char *uuidp, const char *uuidc, char *pathname);
 static FilePublicationReservation reserve_typed_output(
     CarveInfo *candidate, const char *type, const char *hash,
     const char *uuidp, const char *uuidc, char *pathname, char *staging);
@@ -212,6 +215,7 @@ static pthread_mutex_t partial_cleanup_work_is_available;
 static pthread_cond_t partial_cleanup_check_work_available;
 static atomic_bool partial_cleanup_queue_initialized;
 static atomic_bool partial_cleanup_thread_stop;
+static _Atomic uint32_t validated_submissions_pending;
 
 // performance stats
 atomic_ullong header_footer_wait;
@@ -347,7 +351,7 @@ static bool pattern_in_simd_list(PatternList *pl, uint32_t spec_idx, bool is_hea
 static uint64_t read_u64_unaligned(const void *ptr);
 static uint32_t read_u32_unaligned(const void *ptr);
 static uint16_t read_u16_unaligned(const void *ptr);
-static void update_inprogress_directories(void);
+static void update_inprogress_directories(bool purge);
 static uint64_t checkpoint_get_sequence(void);
 static void serialize_essential_offsets(char *filename);
 // these are used in various compile-time branches
@@ -589,29 +593,32 @@ static void serialize_blockclassification_database(void) {
 }
 
 
-// this function wipes all files from the INPROGRESS directory, leaving directory structure intact,
-// then writes each file in the promising_queue to INPROGRESS.
-static void update_inprogress_directories(void) {
+// Refresh snapshots of the promising queue. Ordinary progress refreshes purge
+// old snapshots first; final exit does not purge before attempting publication.
+static void update_inprogress_directories(bool purge) {
 
   char purge_pathname[PATH_MAX];
   CarveInfo **c;
 
-  frame_message("WIPING INPROGRESS DIRECTORIES");
   // A checkpoint can perform additional carving after its first idle barrier.
   // Drain those writes before deleting old snapshots or changing their names.
   filemirror_wait_for_vector_operations(scalpel_state.filemirror);
-  // first wipe all files in the INPROGRESS directory
-  snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/*/*");
-  delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
+  if (purge) {
+    frame_message("WIPING INPROGRESS DIRECTORIES");
+    snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/*");
+    delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
+  }
 
   frame_message("WRITING TO INPROGRESS DIRECTORIES");
   // now walk the promising queue and write each file to INPROGRESS
   rewind_queue(&promising_queue);
   while (! end_of_queue(&promising_queue)) {
     c = nolock_pointer_to_current(&promising_queue);
+    CarveInfoFlavor flavor = (*c)->flavor;
     (*c)->flavor = INPROGRESS;
     // preserve is on, so the candidate isn't destroyed
     write_candidate(c, true);
+    (*c)->flavor = flavor;
     next_element(&promising_queue);
   }
 
@@ -1311,7 +1318,7 @@ static void checkpoint_service_inprogress_requests(bool *write_inprogress, bool 
   completed = atomic_load_explicit(&progress_checkpoint_completed, memory_order_acquire);
 
   if ((*write_inprogress && ! *inprogress_updated) || requested > completed) {
-    update_inprogress_directories();
+    update_inprogress_directories(true);
     *inprogress_updated = true;
 
     if (getenv("SCALPEL3_TEST_EXIT_AFTER_PROGRESS")) {
@@ -1427,11 +1434,24 @@ static void cleanup_partial_artifacts(uuid_t uuid) {
   char purge_pathname[PATH_MAX];
   uuid_string_t uuidp;
 
+  // A validation claim can queue cleanup before its successor write is submitted.
+  // Hold no queue or naming locks while waiting for that handoff, then drain
+  // registered vector operations before deletion. Late partial submissions
+  // enqueue another cleanup pass.
+  while (atomic_load_explicit(&validated_submissions_pending, memory_order_acquire) > 0) {
+    sched_yield();
+  }
+  filemirror_wait_for_vector_operations(scalpel_state.filemirror);
+
   uuid_unparse_lower(uuid, uuidp);
 
   snprintf(purge_pathname, PATH_MAX, "*PROMISING/*/UUIDS-$$%s$$*", uuidp);
   delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
   snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/*/UUIDS-$$%s$$*", uuidp);
+  delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
+  snprintf(purge_pathname, PATH_MAX, "*PROMISING/UUIDS-$$%s$$*", uuidp);
+  delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
+  snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/UUIDS-$$%s$$*", uuidp);
   delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
 }
 
@@ -2718,6 +2738,11 @@ void save_checkpoint(void) {
 
   if (checkpoint_and_exit) {
     exit_checkpoint_committed = true;
+    // Commit restartable state before fallible output refresh. Queued candidates
+    // may never become active again, so -P also applies to the final checkpoint.
+    if (scalpel_state.write_inprogress) {
+      update_inprogress_directories(false);
+    }
   }
 
   lock_fprintf(stdout, "Checkpoint slot %" PRIu32 " committed (sequence %" PRIu64 ").\n",
@@ -5877,6 +5902,7 @@ static void validate_blocks(void) {
   // before the queue is built/drained and while block_validation_complete is
   // still false.
   modico_populate_blocktypes();
+  restore_crash_handlers("MoDiCo block classification");
   if (atomic_load_explicit(&TAKE_CHECKPOINT_AND_EXIT, memory_order_acquire)) {
     frame_message("BLOCK VALIDATION INTERRUPTED BY CHECKPOINT AND EXIT");
     return;
@@ -5995,6 +6021,7 @@ static void validate_blocks(void) {
             &scalpel_state.search_specs[needlenum])
         && scalpel_state.search_specs[needlenum].BATCHEDBLOCKVALIDATOR) {
       scalpel_state.search_specs[needlenum].BATCHEDBLOCKVALIDATOR(needlenum, scalpel_state.blocksize);
+      restore_crash_handlers("batched block validation");
     }
   }
 
@@ -6197,6 +6224,52 @@ static void prune_header_footer_database(void) {
 }
 
 
+// Snapshot the ordinary PROMISING name without mkdir or counter changes. The
+// caller holds the routing lock; this function releases the naming lock before
+// the caller may release routing and verify an existing completed pair.
+static bool promising_canonical_path(CarveInfo *candidate, const char *type, const char *hash,
+                                     const char *uuidp, const char *uuidc, char *pathname) {
+  SearchSpec *spec = &scalpel_state.search_specs[candidate->needleidx];
+  const bool typed = spec->OUTPUTTYPEFUNC != NULL;
+  pthread_mutex_t *lock = typed ? &output_type_lock : &spec->filewritelock;
+  char directory[PATH_MAX];
+  uint64_t number = 0;
+  int length;
+  MUTEX_ERROR_CHECK(pthread_mutex_lock(lock), __LINE__, __FILE__);
+  if (typed) {
+    if (! strcmp(output_type_root, scalpel_state.output_directory)) {
+      for (OutputTypeDirectory *entry = output_type_directories; entry; entry = entry->next) {
+        if (entry->flavor == PROMISING && ! strcmp(entry->type, type)) {
+          number = entry->number;
+          break;
+        }
+      }
+    }
+  }
+  else {
+    number = spec->p_organize_dir_num;
+  }
+  if (! scalpel_state.organize_subdirectories) {
+    length = snprintf(directory, sizeof(directory), "%s/PROMISING", scalpel_state.output_directory);
+  }
+  else if (! typed && spec->promising_in_subdir != 0) {
+    length = snprintf(directory, sizeof(directory), "%s", spec->p_current_subdir);
+  }
+  else {
+    length = snprintf(directory, sizeof(directory), "%s/PROMISING/%s-%" PRIu64,
+                      scalpel_state.output_directory, type, number);
+  }
+  bool ok = length >= 0 && (size_t)length < sizeof(directory);
+  if (ok) {
+    length = snprintf(pathname, PATH_MAX, "%s/UUIDS-$$%s$$%s$$-%s%s.%s", directory,
+                      uuidp, uuidc, hash, candidate->chopped ? "-CHOPPED" : "", type);
+    ok = length >= 0 && length < PATH_MAX;
+  }
+  MUTEX_ERROR_CHECK(pthread_mutex_unlock(lock), __LINE__, __FILE__);
+  return ok;
+}
+
+
 // Allocate consecutive directories independently for each displayed type and
 // flavor. The lock protects names/counters only; writer threads never take it.
 static FilePublicationReservation reserve_typed_output(
@@ -6262,7 +6335,9 @@ static FilePublicationReservation reserve_typed_output(
       handle_error(SCALPEL_ERROR_FILE_WRITE, "Output pathname is too long", __LINE__, __FILE__);
     }
   }
-  FilePublicationReservation result = filemirror_reserve_output(pathname, candidate->flavor, staging);
+  FilePublicationReservation result = candidate->flavor == PROMISING
+      ? promising_route_reserve_new(pathname, staging)
+      : filemirror_reserve_output(pathname, candidate->flavor, staging);
   if (result == FILE_PUBLICATION_RESERVED && new_snapshot) {
     if (candidate->flavor == INPROGRESS) {
       strcpy(candidate->inprogress_pathname, pathname);
@@ -6306,6 +6381,8 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
   bool dont_carve = false;
   bool too_small = false;
   bool duplicate_validation = false;
+  bool trusted_partial_hit = false;
+  bool validated_submission_pending = false;
   uuid_string_t uuidp;
   uuid_string_t uuidc;
 
@@ -6335,6 +6412,13 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
                    candidate->flavor == PROMISING ? "PROMISING" : "INPROGRESS",
                    uuidp);
     }
+  }
+
+  // Register before publishing a family claim, including duplicate/DONTCARVE
+  // paths. Cleanup must not mistake the pre-submission window for writer idle.
+  if (candidate->flavor == VALIDATED) {
+    atomic_fetch_add_explicit(&validated_submissions_pending, 1, memory_order_acq_rel);
+    validated_submission_pending = true;
   }
 
   if (candidate->flavor == VALIDATED
@@ -6434,7 +6518,31 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
                    candidate->flavor == PROMISING ? "PROMISING" : (candidate->flavor == VALIDATED ? "VALIDATED" : "INPROGRESS"));
     }
 
-    if (scalpel_state.search_specs[candidate->needleidx].OUTPUTTYPEFUNC) {
+    PromisingRouteRequest route_request;
+    bool routed = false;
+    const bool route_locked = candidate->flavor == PROMISING;
+    if (route_locked) {
+      promising_route_prepare(candidate, cloneb ? cloneb : candidate->b, output_type, &route_request);
+      memcpy(route_request.raw_filename_hash, sha256hex, sizeof(route_request.raw_filename_hash));
+      routed = promising_route_find(&route_request, cloneb ? cloneb : candidate->b,
+                                    file_pathname, file_staging_pathname, &reservation);
+      if (! routed && promising_canonical_path(candidate, output_type, sha256hex,
+                                               uuidp, uuidc, file_pathname)) {
+        routed = promising_route_find_canonical(&route_request, candidate,
+                    cloneb ? cloneb : candidate->b, output_type, file_pathname,
+                    file_staging_pathname, &reservation);
+      }
+    }
+    if (routed) {
+      // A routed retry owns a reservation at the old path, not a new bucket slot.
+      dont_carve = reservation != FILE_PUBLICATION_RESERVED;
+      trusted_partial_hit = dont_carve;
+      blockvector_pathname[0] = 0;
+      if (scalpel_state.write_blockvectors) {
+        snprintf(blockvector_pathname, sizeof(blockvector_pathname), "%s.BLOCKVECTOR.txt", file_pathname);
+      }
+    }
+    else if (scalpel_state.search_specs[candidate->needleidx].OUTPUTTYPEFUNC) {
       reservation = reserve_typed_output(candidate, output_type, sha256hex,
                                          uuidp, uuidc, file_pathname, file_staging_pathname);
       if (reservation == FILE_PUBLICATION_RESERVED) {
@@ -6551,9 +6659,8 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
                  scalpel_state.search_specs[candidate->needleidx].p_current_subdir, uuidp, uuidc, sha256hex,
                  scalpel_state.search_specs[candidate->needleidx].FILETYPE);
 
-        // reserve a hidden staging pathname for write-once publication.
-        reservation = filemirror_reserve_output(file_pathname, candidate->flavor,
-                                                 file_staging_pathname);
+        // A pathname collision alone cannot suppress different provenance.
+        reservation = promising_route_reserve_new(file_pathname, file_staging_pathname);
         if (reservation == FILE_PUBLICATION_RESERVED) {
           scalpel_state.search_specs[candidate->needleidx].promising_in_subdir++;
 
@@ -6627,6 +6734,16 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
       MUTEX_ERROR_CHECK(pthread_mutex_unlock(&scalpel_state.search_specs[candidate->needleidx].filewritelock), __LINE__, __FILE__);
     }
 
+    if (route_locked) {
+      if (reservation == FILE_PUBLICATION_RESERVED) {
+        promising_route_reserved(&route_request, file_pathname, file_staging_pathname);
+      }
+      MUTEX_ERROR_CHECK(pthread_mutex_unlock(&promising_route_mutex), __LINE__, __FILE__);
+      if (reservation == FILE_PUBLICATION_RESERVED) {
+        PROMISING_ROUTE_HOOK("reserved-unlocked", file_pathname);
+      }
+    }
+
     if (scalpel_state.mode_verbose) {
       lock_fprintf(stdout,
                    "write_candidate() using pathname\n\"%s\"\n for "
@@ -6693,6 +6810,19 @@ void write_candidate(CarveInfo **candidatep, bool preserve) {
     filemirror_update_blockmap(scalpel_state.filemirror, candidate->b);
   }
 
+  // Submission has registered vector I/O, or suppressed-output handling is done.
+  // Release before candidate ownership/destruction below; there is no early return.
+  if (validated_submission_pending) {
+    atomic_fetch_sub_explicit(&validated_submissions_pending, 1, memory_order_acq_rel);
+  }
+
+  if (trusted_partial_hit) {
+    candidate->partial_artifact_written = true;
+    if (primary_uuid_is_killed(candidate->binuuid)) {
+      queue_partial_cleanup(candidate->binuuid);
+    }
+  }
+
   // A write-once reservation may suppress publication after the snapshot was
   // prepared. Only the writer owns clones that were actually submitted.
   if (dont_carve && cloneb) {
@@ -6746,6 +6876,7 @@ static void start_threads(void) {
 
   // initialize global data structures for threads
 
+  atomic_init(&validated_submissions_pending, 0);
   atomic_init(&partial_cleanup_thread_stop, false);
 
   if (pthread_mutex_init(&partial_cleanup_work_is_available, &mutextype)) {
@@ -8643,7 +8774,7 @@ void carve_files(void) {
 
   frame_message("CLEANING INPROGRESS DIRECTORIES");
   // wipe all files in the INPROGRESS directory for a fresh start
-  snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/*/*");
+  snprintf(purge_pathname, PATH_MAX, "*INPROGRESS/*");
   delete_files_recursive(scalpel_state.base_output_directory, purge_pathname);
   frame_message("CLEANUP OF INPROGRESS DIRECTORIES COMPLETE");
 
@@ -8674,6 +8805,7 @@ void carve_files(void) {
   }
 
   // create thread pools
+  promising_route_start();
   lock_fprintf(stdout, "Starting threads.\n");
   start_threads();
 

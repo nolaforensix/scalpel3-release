@@ -49,3 +49,40 @@ Official images and reference data:
 [DFRWS 2006](https://github.com/dfrws/dfrws2006-challenge) and
 
 [DFRWS 2007](https://github.com/dfrws/dfrws2007-challenge).
+
+## DFRWS 2006 disk visualization
+
+After the DFRWS 2006 inputs have been downloaded, run
+`TESTS/cmdline.diskviz.dfrws2006`. The script creates `actual.img.key` under
+`${SCALPEL3_DATA}/WORK/diskviz-dfrws2006` and opens one `diskviz` window.
+Its first four views group the mapped file blocks contiguously; the last four
+use the actual disk-sector order. Press `3` and `7` to compare the block views,
+or use the arrow keys to walk through all eight views. No random layout is
+generated. The optional `--variant actual` spelling remains accepted.
+
+The key matches the 32 complete reference files against the 512-byte image.
+Only unique matches are assigned; ambiguous and non-reference sectors are
+marked UNMAPPED and drawn dark, preserving their real positions. No partial
+files are added. The unfragmented comparison groups the same mapped blocks;
+it does not restore ambiguous blocks. This is a reference-based visualization,
+not an authoritative map of every sector's original ownership.
+
+## DFRWS 2007 disk visualization
+
+Run `TESTS/cmdline.diskviz.dfrws2007` from `src`. The script reuses verified
+local inputs or downloads missing ones, then opens the same eight diskviz
+views. Views 1-4 group file blocks contiguously for comparison; views 5-8
+retain the real sector order from the official layout table. No random layout
+is generated.
+
+All 85 complete files are mapped, including their actual fragment boundaries.
+The 34 incomplete files and other sectors are left UNMAPPED. Previews are
+reconstructed from the image in the official file-block order; all 83 published
+complete-file MD5s must match before diskviz opens. The two complete ZIPs have
+layout entries but no published hashes or exact lengths, so their previews
+retain final-sector padding.
+
+The key, previews and `mapping.json` are written under
+`${SCALPEL3_DATA}/WORK/diskviz-dfrws2007` (about 220 MiB). `SCALPEL3_DATA`
+defaults to `~/SCALPEL3_DATA`. The source image is not changed, and this does
+not run a carving test. Non-image files use large file-type labels.

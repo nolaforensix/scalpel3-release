@@ -13,6 +13,30 @@ AC_MSG_NOTICE([Using library path $LDFLAGS])
 AC_CONFIG_SRCDIR([src])
 AM_INIT_AUTOMAKE([subdir-objects])
 AC_CONFIG_MACRO_DIRS([m4])
+AC_CANONICAL_HOST
+AC_ARG_VAR([MACOSX_DEPLOYMENT_TARGET], [minimum macOS version for dependencies and all Scalpel3 targets])
+AS_CASE([$host_os], [darwin*], [
+  AS_IF([test -z "$MACOSX_DEPLOYMENT_TARGET"], [
+    MACOSX_DEPLOYMENT_TARGET=`sw_vers -productVersion` ||
+      AC_MSG_ERROR([cannot determine the macOS deployment target; set MACOSX_DEPLOYMENT_TARGET explicitly])
+  ])
+  AS_CASE([$MACOSX_DEPLOYMENT_TARGET],
+    [""|*[[!0-9.]]*|.*|*.|*..*|*.*.*.*],
+    [AC_MSG_ERROR([MACOSX_DEPLOYMENT_TARGET must be a numeric version such as 27.0.1])])
+  for scalpel_flag in $CPPFLAGS $CFLAGS $CXXFLAGS $LDFLAGS; do
+    AS_CASE([$scalpel_flag], [-mmacosx-version-min=*], [
+      AS_IF([test "x$scalpel_flag" != "x-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"],
+        [AC_MSG_ERROR([conflicting $scalpel_flag; set MACOSX_DEPLOYMENT_TARGET consistently and rebuild dependencies when changing it])])
+    ])
+  done
+  # An export in init_scalpel3.sh cannot survive a later shell's make invocation.
+  # Persist the target in both languages and link flags, including helper tools.
+  CFLAGS="$CFLAGS -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  CXXFLAGS="${CXXFLAGS--g -O2} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  LDFLAGS="$LDFLAGS -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+  export MACOSX_DEPLOYMENT_TARGET
+  AC_MSG_NOTICE([macOS deployment target: $MACOSX_DEPLOYMENT_TARGET (saved for subsequent builds)])
+])
 LT_INIT
 #AC_CONFIG_HEADERS([config.h])
 AC_PROG_INSTALL
@@ -94,6 +118,39 @@ AC_CHECK_LIB([dl], [dlclose], [], [AC_MSG_ERROR(scalpel3 requires 'libdl'.)])
 AC_CHECK_LIB([elf], [elf_begin], [], [AC_MSG_ERROR(scalpel3 requires 'libelf'.)])
 AC_CHECK_LIB([backtrace], [backtrace_create_state], [], [AC_MSG_ERROR(scalpel3 requires 'libbacktrace'.)])
 AC_CHECK_LIB([mpg123], [mpg123_format], [], [AC_MSG_ERROR(scalpel3 requires 'mpg123'.)])
+
+# Optional for existing installations; the normal setup script requires it.
+AC_ARG_WITH([faad],
+  [AS_HELP_STRING([--with-faad=auto|yes|no], [AAC-LC validation using FAAD2 (default: auto)])],
+  [with_faad="$withval"], [with_faad=auto])
+AS_CASE([$with_faad], [auto|yes|no], [],
+  [AC_MSG_ERROR([--with-faad must be auto, yes, or no])])
+have_faad=no
+AS_IF([test "x$with_faad" != xno], [
+  AC_CHECK_HEADER([neaacdec.h], [
+    AC_CHECK_LIB([faad], [NeAACDecDecode], [
+      scalpel_save_LIBS="$LIBS"
+      LIBS="-lfaad $LIBS"
+      AC_MSG_CHECKING([whether FAAD reports encoded AAC channel counts accurately])
+      AC_RUN_IFELSE([AC_LANG_SOURCE([[
+#include "$srcdir/src/faad_validation_probe.c"
+      ]])], [have_faad=yes], [have_faad=no], [have_faad=no])
+      AC_MSG_RESULT([$have_faad])
+      AS_IF([test "x$have_faad" = xyes], [
+        AC_DEFINE([HAVE_LIBFAAD], [1], [Use FAAD2 for MOV/MP4 AAC-LC validation])
+      ], [LIBS="$scalpel_save_LIBS"])
+    ])
+  ])
+])
+AS_IF([test "x$have_faad" = xyes], [
+  AC_MSG_NOTICE([MOV/MP4 AAC-LC validation: enabled (FAAD2)])
+], [
+  AS_IF([test "x$with_faad" = xyes], [
+    AC_MSG_ERROR([AAC-LC validation requires FAAD2 with accurate encoded-channel reporting (2.11.4 or a compatible backport). The linked library is missing, unsuitable, or could not run the probe. Run init_scalpel3.sh, or build a private library with python3 src/faad_setup.py --prefix /path/to/faad and prepend its include/lib paths when configuring.])
+  ])
+  AC_MSG_WARN([MOV/MP4 AAC-LC payload validation is disabled; unsupported audio retains conservative recovery. FAAD2 2.11.4 or a compatible backport must pass the channel-reporting probe. See src/faad_setup.py, then rerun configure --with-faad=yes.])
+])
+
 AC_CHECK_LIB([archive], [archive_read_open_memory], [], [AC_MSG_ERROR(scalpel3 requires 'libarchive'.)])
 AC_CHECK_LIB([sqlite3], [sqlite3_deserialize], [], [AC_MSG_ERROR(scalpel3 requires 'libsqlite3'.)])
 AC_CHECK_LIB([bz2], [BZ2_bzDecompressInit], [], [AC_MSG_ERROR(scalpel3 requires 'libbz2'.)])
