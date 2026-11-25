@@ -1,0 +1,1643 @@
+--- a/libde265/CMakeLists.txt
++++ b/libde265/CMakeLists.txt
+@@ -6,6 +6,7 @@
+   cabac.cc
+   contextmodel.cc
+   de265.cc
++  scalpel-guard.cc
+   deblock.cc
+   decctx.cc
+   dpb.cc
+@@ -77,6 +78,7 @@
+ 
+ set (libde265_public_headers
+   de265.h
++  scalpel-guard.h
+   ${CMAKE_CURRENT_BINARY_DIR}/de265-version.h
+ )
+ 
+--- a/libde265/contextmodel.cc
++++ b/libde265/contextmodel.cc
+@@ -22,6 +22,7 @@
+ #include <assert.h>
+ #include <iomanip>
+ #include <sstream>
++#include <memory>
+ 
+ bool D = false;
+ 
+@@ -89,15 +90,12 @@
+   assert(refcnt); // not necessarily so, but we never use it on an uninitialized object
+ 
+   if (*refcnt > 1) {
++    auto replacement = std::make_unique<context_model[]>(CONTEXT_MODEL_TABLE_LENGTH);
++    auto references = std::make_unique<int>(1);
++    memcpy(replacement.get(), model, sizeof(context_model)*CONTEXT_MODEL_TABLE_LENGTH);
+     (*refcnt)--;
+-
+-    context_model* oldModel = model;
+-
+-    model = new context_model[CONTEXT_MODEL_TABLE_LENGTH];
+-    refcnt= new int;
+-    *refcnt=1;
+-
+-    memcpy(model,oldModel,sizeof(context_model)*CONTEXT_MODEL_TABLE_LENGTH);
++    model = replacement.release();
++    refcnt = references.release();
+   }
+ }
+ 
+@@ -167,6 +165,9 @@
+ {
+   if (refcnt && *refcnt==1) { return; }
+ 
++  auto replacement = std::make_unique<context_model[]>(CONTEXT_MODEL_TABLE_LENGTH);
++  auto references = std::make_unique<int>(1);
++
+   if (refcnt) {
+     assert(*refcnt>1);
+     (*refcnt)--;
+@@ -174,11 +175,10 @@
+ 
+   if (D) printf("%p (alloc)\n",static_cast<void*>(this));
+ 
+-  model = new context_model[CONTEXT_MODEL_TABLE_LENGTH];
++  model = replacement.release();
+   // Without initializing the model, we got an invalid model state during decoding (issue #236)
+   memset(model, 0, sizeof(context_model) * CONTEXT_MODEL_TABLE_LENGTH);
+-  refcnt= new int;
+-  *refcnt=1;
++  refcnt = references.release();
+ }
+ 
+ 
+--- a/libde265/de265.cc
++++ b/libde265/de265.cc
+@@ -32,6 +32,25 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <mutex>
++#include <new>
++#include <stdexcept>
++
++// Private feasibility build: discard a context after allocation failure.
++template<class Function>
++static de265_error allocation_guard(Function&& operation)
++{
++  try {
++    return operation();
++  } catch (const guard_abort&) {
++    return DE265_ERROR_UNSPECIFIED_DECODING_ERROR;
++  } catch (const std::bad_alloc&) {
++    guard_fail(guard_current(), DE265_GUARD_OOM);
++    return DE265_ERROR_OUT_OF_MEMORY;
++  } catch (const std::length_error&) {
++    guard_fail(guard_current(), DE265_GUARD_OOM);
++    return DE265_ERROR_OUT_OF_MEMORY;
++  }
++}
+ 
+ 
+ // TODO: should be in some vps.c related header
+@@ -223,8 +242,16 @@
+ 
+   // do initializations
+ 
+-  init_scan_orders();
+-  pps_scan_cache_init();
++  de265_error setup = allocation_guard([] {
++    init_scan_orders();
++    pps_scan_cache_init();
++    return DE265_OK;
++  });
++  if (setup != DE265_OK) {
++    pps_scan_cache_free();
++    de265_init_count--;
++    return setup;
++  }
+ 
+   if (!alloc_and_init_significant_coeff_ctxIdx_lookupTable()) {
+     pps_scan_cache_free();
+@@ -261,8 +288,12 @@
+     return nullptr;
+   }
+ 
+-  decoder_context* ctx = new decoder_context;
+-  if (!ctx) {
++  decoder_context* ctx = nullptr;
++  de265_error allocated = allocation_guard([&] {
++    ctx = new decoder_context;
++    return DE265_OK;
++  });
++  if (allocated != DE265_OK) {
+     de265_free();
+     return nullptr;
+   }
+@@ -274,10 +305,13 @@
+ LIBDE265_API de265_error de265_free_decoder(de265_decoder_context* de265ctx)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  de265_guard* job = ctx->guard_job;
++  guard_scope scope(job);
+ 
+   ctx->stop_thread_pool();
+ 
+   delete ctx;
++  guard_decoder_freed(job);
+ 
+   return de265_free();
+ }
+@@ -286,6 +320,10 @@
+ LIBDE265_API de265_error de265_start_worker_threads(de265_decoder_context* de265ctx, int number_of_threads)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job && number_of_threads != 0) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return DE265_ERROR_NOT_IMPLEMENTED_YET;
++  }
+ 
+   if (number_of_threads > MAX_THREADS) {
+     number_of_threads = MAX_THREADS;
+@@ -356,6 +394,10 @@
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
+   const uint8_t* data = reinterpret_cast<const uint8_t*>(data8);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return DE265_ERROR_NOT_IMPLEMENTED_YET;
++  }
+ 
+   //printf("push data (size %d)\n",len);
+   //dumpdata(data8,16);
+@@ -370,25 +412,60 @@
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
+   const uint8_t* data = reinterpret_cast<const uint8_t*>(data8);
++  guard_scope scope(ctx->guard_job);
+ 
+   //printf("push NAL (size %d)\n",len);
+   //dumpdata(data8,16);
+ 
+-  return ctx->nal_parser.push_NAL(data,len,pts,user_data);
++  return allocation_guard([&] {
++    guard_tick(0);
++    if (ctx->guard_job) {
++      if (!data || len < 2) {
++        guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++        return DE265_ERROR_INVALID_ARGUMENT;
++      }
++      if (len > 16 * 1024 * 1024 || ctx->guard_input_nals >= 256 ||
++          uint64_t(len) > 32 * 1024 * 1024 - ctx->guard_input_bytes) {
++        guard_fail(ctx->guard_job, DE265_GUARD_LIMIT);
++        return DE265_ERROR_NAL_SIZE_EXCEEDS_SECURITY_LIMIT;
++      }
++      ++ctx->guard_input_nals;
++      ctx->guard_input_bytes += len;
++    }
++    return ctx->nal_parser.push_NAL(data,len,pts,user_data);
++  });
+ }
+ 
+ 
+ LIBDE265_API de265_error de265_decode(de265_decoder_context* de265ctx, int* more)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
+-
+-  return ctx->decode(more);
++  guard_scope scope(ctx->guard_job);
++
++  de265_error result = allocation_guard([&] {
++    guard_tick(1);
++    return ctx->decode(more);
++  });
++  if (result == DE265_ERROR_OUT_OF_MEMORY) {
++    guard_fail(ctx->guard_job, DE265_GUARD_OOM);
++  } else if (result != DE265_OK && result != DE265_ERROR_WAITING_FOR_INPUT_DATA) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++  }
++  if ((result == DE265_ERROR_OUT_OF_MEMORY ||
++       (ctx->guard_job && de265_guard_get_status(ctx->guard_job) != DE265_GUARD_OK)) && more) {
++    *more = 0;
++  }
++  return result;
+ }
+ 
+ 
+ LIBDE265_API void        de265_push_end_of_NAL(de265_decoder_context* de265ctx)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+ 
+   ctx->nal_parser.flush_data();
+ }
+@@ -405,20 +482,24 @@
+ 
+ LIBDE265_API de265_error de265_flush_data(de265_decoder_context* de265ctx)
+ {
+-  de265_push_end_of_NAL(de265ctx);
+-
+-  decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
+-
+-  ctx->nal_parser.flush_data();
+-  ctx->nal_parser.mark_end_of_stream();
+-
+-  return DE265_OK;
++  decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  guard_scope scope(ctx->guard_job);
++  return allocation_guard([&] {
++    guard_tick(0);
++    ctx->nal_parser.flush_data();
++    ctx->nal_parser.mark_end_of_stream();
++    return DE265_OK;
++  });
+ }
+ 
+ 
+ LIBDE265_API void de265_reset(de265_decoder_context* de265ctx)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+ 
+   //printf("--- reset ---\n");
+ 
+@@ -492,18 +573,30 @@
+ LIBDE265_API void de265_set_limit_TID(de265_decoder_context* de265ctx,int max_tid)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+   ctx->set_limit_TID(max_tid);
+ }
+ 
+ LIBDE265_API void de265_set_framerate_ratio(de265_decoder_context* de265ctx,int percent)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+   ctx->set_framerate_ratio(percent);
+ }
+ 
+ LIBDE265_API int  de265_change_framerate(de265_decoder_context* de265ctx,int more)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return 0;
++  }
+   return ctx->change_framerate(more);
+ }
+ 
+@@ -518,6 +611,11 @@
+ LIBDE265_API void de265_set_parameter_bool(de265_decoder_context* de265ctx, enum de265_param param, int value)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job && param != DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH &&
++      param != DE265_DECODER_PARAM_SUPPRESS_FAULTY_PICTURES) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+ 
+   switch (param)
+     {
+@@ -557,6 +655,10 @@
+ LIBDE265_API void de265_set_parameter_int(de265_decoder_context* de265ctx, enum de265_param param, int value)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+ 
+   switch (param)
+     {
+@@ -759,6 +861,10 @@
+                                                        void* userdata)
+ {
+   decoder_context* ctx = reinterpret_cast<decoder_context*>(de265ctx);
++  if (ctx->guard_job) {
++    guard_fail(ctx->guard_job, DE265_GUARD_UNSUPPORTED);
++    return;
++  }
+ 
+   ctx->set_image_allocation_functions(allocfunc, userdata);
+ }
+--- a/libde265/deblock.cc
++++ b/libde265/deblock.cc
+@@ -165,6 +165,7 @@
+ 
+         // check for corrupted streams
+         if (img->is_SliceHeader_available(x0,y0)==false) {
++          if (guard_current()) { guard_unsupported(); }
+           return false;
+         }
+ 
+@@ -232,6 +233,7 @@
+   bool deblocking_enabled=false;
+ 
+   for (int y=0;y<img->get_sps().PicHeightInCtbsY;y++) {
++    guard_tick(uint64_t(img->get_sps().PicWidthInCtbsY) * img->get_sps().CtbSizeY * img->get_sps().CtbSizeY);
+     deblocking_enabled |= derive_edgeFlags_CTBRow(img,y);
+   }
+ 
+@@ -260,6 +262,7 @@
+ 
+   for (int y=yStart;y<yEnd;y+=yIncr)
+     for (int x=xStart;x<xEnd;x+=xIncr) {
++      if (x == xStart) { guard_tick(uint64_t(xEnd - xStart) * 16); }
+       int xDi = x<<2;
+       int yDi = y<<2;
+ 
+@@ -429,6 +432,7 @@
+ 
+   for (int y=yStart;y<yEnd;y+=yIncr)
+     for (int x=xStart;x<xEnd;x+=xIncr) {
++      if (x == xStart) { guard_tick(uint64_t(xEnd - xStart) * 16); }
+       // x;y in deblocking units (4x4 pixels)
+ 
+       int xDi = x<<2; // *4 -> pixel resolution
+@@ -659,6 +663,7 @@
+ 
+   for (int y=yStart;y<yEnd;y+=yIncr)
+     for (int x=xStart;x<xEnd;x+=xIncr) {
++      if (x == xStart) { guard_tick(uint64_t(xEnd - xStart) * 16); }
+       int xDi = x << (3-SubWidthC);
+       int yDi = y << (3-SubHeightC);
+ 
+--- a/libde265/decctx.cc
++++ b/libde265/decctx.cc
+@@ -107,6 +107,8 @@
+ {
+   assert(thread_contexts==nullptr);
+ 
++  if (guard_current() && n != 1) { guard_unsupported(); }
++  guard_thread_bytes.acquire(uint64_t(n) * sizeof(thread_context) + sizeof(size_t));
+   thread_contexts = new thread_context[n];
+   nThreadContexts = n;
+ }
+@@ -366,6 +368,11 @@
+   if (err != DE265_OK) {
+     return err;
+   }
++  if (guard_job && (new_vps->vps_max_layers != 1 || new_vps->vps_max_sub_layers != 1 ||
++                    new_vps->vps_max_layer_id != 0 || new_vps->vps_extension_flag ||
++                    new_vps->vps_num_hrd_parameters != 0)) {
++    guard_unsupported();
++  }
+ 
+   if (param_vps_headers_fd>=0) {
+     new_vps->dump(param_vps_headers_fd);
+@@ -386,6 +393,7 @@
+   if ((err=new_sps->read(this, &reader)) != DE265_OK) {
+     return err;
+   }
++  guard_admit_sps(*new_sps, *this);
+ 
+   if (param_sps_headers_fd>=0) {
+     new_sps->dump(param_sps_headers_fd);
+@@ -477,7 +485,7 @@
+     return true;
+   }
+ 
+-  const std::vector<uint32_t>& RStoTS = pps.scan->CtbAddrRStoTS;
++  const auto& RStoTS = pps.scan->CtbAddrRStoTS;
+ 
+   uint32_t prevAddr = imgunit->slice_units.back()->shdr->slice_segment_address;
+   uint32_t thisAddr = shdr->slice_segment_address;
+@@ -513,13 +521,13 @@
+ 
+   // --- read slice header ---
+ 
+-  slice_segment_header* shdr = new slice_segment_header;
++  auto header_owner = std::make_unique<slice_segment_header>();
++  slice_segment_header* shdr = header_owner.get();
+   bool continueDecoding;
+   de265_error err = shdr->read(&reader,this, &continueDecoding);
+   if (!continueDecoding) {
+     if (img) { img->integrity = INTEGRITY_NOT_DECODED; }
+     nal_parser.free_NAL_unit(std::move(nal));
+-    delete shdr;
+     return err;
+   }
+ 
+@@ -532,7 +540,6 @@
+     {
+       if (img!=nullptr) img->integrity = INTEGRITY_NOT_DECODED;
+       nal_parser.free_NAL_unit(std::move(nal));
+-      delete shdr;
+       return err;
+     }
+ 
+@@ -549,7 +556,6 @@
+     if (skipped > shdr->entry_point_offset[i]) {
+       add_warning(DE265_WARNING_SLICEHEADER_INVALID, false);
+       nal_parser.free_NAL_unit(std::move(nal));
+-      delete shdr;
+       return DE265_ERROR_CODED_PARAMETER_OUT_OF_RANGE;
+     }
+     shdr->entry_point_offset[i] -= skipped;
+@@ -558,9 +564,11 @@
+   // --- start a new image if this is the first slice ---
+ 
+   if (shdr->first_slice_segment_in_pic_flag) {
+-    image_unit* imgunit = new image_unit;
++    auto image_owner = std::make_unique<image_unit>();
++    image_unit* imgunit = image_owner.get();
+     imgunit->img = this->img;
+     image_units.push_back(imgunit);
++    image_owner.release();
+ 
+     // A new picture starts here. Drop the reference to the previous picture's
+     // slice header, whose storage may be released independently of this decoder
+@@ -581,13 +589,15 @@
+     // which a crafted stream of non-first slice NALs can exploit to grow memory
+     // without bound.
+     this->img->add_slice_segment_header(shdr);
++    header_owner.release();
+ 
+     // The header is now owned by the image and stays alive at least until the
+     // image is released, so it is safe for a following dependent slice to copy
+     // from it. Only retained headers may become 'previous_slice_header'.
+     previous_slice_header = shdr;
+ 
+-    slice_unit* sliceunit = new slice_unit(this);
++    auto slice_owner = std::make_unique<slice_unit>(this);
++    slice_unit* sliceunit = slice_owner.get();
+     sliceunit->nal = std::move(nal);
+     sliceunit->shdr = shdr;
+     sliceunit->reader = reader;
+@@ -596,16 +606,16 @@
+ 
+ 
+     image_units.back()->slice_units.push_back(sliceunit);
++    slice_owner.release();
+   }
+   else {
+     nal_parser.free_NAL_unit(std::move(nal));
+-    delete shdr;
+   }
+ 
+   bool did_work;
+   err = decode_some(&did_work);
+ 
+-  return DE265_OK;
++  return err;
+ }
+ 
+ 
+@@ -675,7 +685,21 @@
+     // so we will have to replace this with keeping track of which CTB should have
+     // been decoded (but aren't because of the input stream being faulty)
+ 
+-    imgunit->img->mark_all_CTB_progress(CTB_PROGRESS_PREFILTER);
++    if (guard_job) {
++      de265_image* picture = imgunit->img;
++      if (picture->integrity != INTEGRITY_CORRECT ||
++          picture->guard_decoded_ctbs != picture->number_of_ctbs()) {
++        guard_unsupported();
++      }
++      for (uint32_t i = 0; i < picture->number_of_ctbs(); ++i) {
++        guard_tick(1);
++        if (picture->ctb_progress[i].get_progress() < CTB_PROGRESS_PREFILTER) {
++          guard_unsupported();
++        }
++      }
++    } else {
++      imgunit->img->mark_all_CTB_progress(CTB_PROGRESS_PREFILTER);
++    }
+ 
+ 
+ 
+@@ -697,6 +721,17 @@
+     }
+ 
+ 
++    if (guard_job) {
++      guard_tick(0);
++      if (err != DE265_OK || imgunit->img->integrity != INTEGRITY_CORRECT) {
++        guard_unsupported();
++      }
++      for (uint32_t i = 0; i < imgunit->img->number_of_ctbs(); ++i) {
++        guard_tick(1);
++        imgunit->img->ctb_progress[i].set_progress(CTB_PROGRESS_SAO);
++      }
++      imgunit->img->guard_complete = true;
++    }
+     push_picture_to_output_queue(imgunit);
+ 
+     // remove just decoded image unit from queue
+@@ -752,6 +787,15 @@
+ 
+   if (imgunit->img->get_pps().entropy_coding_sync_enabled_flag &&
+       sliceunit->shdr->first_slice_segment_in_pic_flag) {
++    if (guard_job) {
++      const uint64_t rows = img->get_sps().PicHeightInCtbsY;
++      if (!rows || rows > 512) { guard_unsupported(); }
++      // Each row may retain an independent CABAC model. Include both sides
++      // of copy-on-write; vector storage is charged separately by its allocator.
++      imgunit->guard_wpp_model_bytes.acquire(2 * rows *
++          (CONTEXT_MODEL_TABLE_LENGTH * sizeof(context_model) + sizeof(int)));
++      guard_tick(rows * CONTEXT_MODEL_TABLE_LENGTH);
++    }
+     imgunit->ctx_models.resize( (img->get_sps().PicHeightInCtbsY-1) ); //* CONTEXT_MODEL_TABLE_LENGTH );
+     imgunit->StatCoeff_models.assign( (img->get_sps().PicHeightInCtbsY-1), {{0,0,0,0}} );
+   }
+@@ -770,6 +814,7 @@
+                                                     slice_unit* sliceunit,
+                                                     int progress)
+ {
++  if (guard_job) { return; } // Never invent decoded coverage in strict mode.
+   //printf("mark whole slice\n");
+ 
+ 
+@@ -834,7 +879,7 @@
+   // If this is the first slice segment, mark all CTBs before this as processed
+   // (the real first slice segment could be missing).
+ 
+-  if (imgunit->is_first_slice_segment(sliceunit)) {
++  if (!guard_job && imgunit->is_first_slice_segment(sliceunit)) {
+     slice_segment_header* shdr = sliceunit->shdr;
+     int firstCTB = shdr->slice_segment_address;
+ 
+@@ -1160,6 +1205,32 @@
+   }
+   ctx->process_nal_hdr(&nal_hdr);
+ 
++  if (guard_job) {
++    guard_tick(1);
++    if (nal_hdr.nuh_layer_id != 0 || nal_hdr.nuh_temporal_id != 0) {
++      guard_unsupported();
++    }
++    bool* seen = nullptr;
++    switch (nal_hdr.nal_unit_type) {
++      case NAL_UNIT_VPS_NUT: seen = &guard_vps_seen; break;
++      case NAL_UNIT_SPS_NUT: seen = &guard_sps_seen; break;
++      case NAL_UNIT_PPS_NUT: seen = &guard_pps_seen; break;
++      case 19: case 20: // IDR only: no reference-picture synthesis.
++        if (!guard_vps_seen || !guard_sps_seen || !guard_pps_seen) {
++          guard_unsupported();
++        }
++        break;
++      case NAL_UNIT_PREFIX_SEI_NUT: case NAL_UNIT_SUFFIX_SEI_NUT:
++        if (++guard_sei_nals > 32) { guard_unsupported(); }
++        break;
++      default: guard_unsupported();
++    }
++    if (seen) {
++      if (*seen || guard_picture_seen) { guard_unsupported(); }
++      *seen = true;
++    }
++  }
++
+   if (nal_hdr.nuh_layer_id > 0) {
+     // Discard all NAL units with nuh_layer_id > 0
+     // These will have to be handled by an SHVC decoder.
+@@ -1378,6 +1449,7 @@
+ int decoder_context::generate_unavailable_reference_picture(const seq_parameter_set* sps,
+                                                             int POC, bool longTerm)
+ {
++  if (guard_job) { guard_unsupported(); }
+   assert(dpb.has_free_dpb_picture(true));
+ 
+   std::shared_ptr<const seq_parameter_set> current_sps = this->sps[ (int)current_pps->seq_parameter_set_id ];
+@@ -1971,6 +2043,16 @@
+                                                    nal_header* nal_hdr,
+                                                    void* user_data)
+ {
++  if (guard_job) {
++    guard_tick(1);
++    if (hdr->slice_type != SLICE_TYPE_I || hdr->dependent_slice_segment_flag ||
++        (!guard_picture_seen && (!hdr->first_slice_segment_in_pic_flag ||
++                                 hdr->slice_segment_address != 0)) ||
++        (guard_picture_seen && hdr->first_slice_segment_in_pic_flag)) {
++      guard_unsupported();
++    }
++    guard_picture_seen = true;
++  }
+   *err = DE265_OK;
+ 
+   flush_reorder_buffer_at_this_frame = false;
+@@ -1987,7 +2069,9 @@
+ 
+   current_pps = pps[pps_id];
+   current_sps = sps[ (int)current_pps->seq_parameter_set_id ];
++  if (guard_job && !current_sps) { guard_unsupported(); }
+   current_vps = vps[ (int)current_sps->video_parameter_set_id ];
++  if (guard_job && !current_vps) { guard_unsupported(); }
+ 
+   calc_tid_and_framerate_ratio();
+ 
+@@ -2236,6 +2320,11 @@
+ 
+ void error_queue::add_warning(de265_error warning, bool once)
+ {
++  if (guard_current()) {
++    guard_fail(guard_current(), warning == DE265_ERROR_OUT_OF_MEMORY ?
++               DE265_GUARD_OOM : DE265_GUARD_UNSUPPORTED);
++    throw guard_abort{};
++  }
+   std::lock_guard<std::mutex> lock(m_mutex);
+ 
+   // check if warning was already shown
+--- a/libde265/decctx.h
++++ b/libde265/decctx.h
+@@ -178,6 +178,7 @@
+   thread_context* thread_contexts; /* NOTE: cannot use std::vector, because thread_context has
+                                       no copy constructor. */
+   int nThreadContexts;
++  guard_reservation guard_thread_bytes;
+ 
+ public:
+   decoder_context* ctx;
+@@ -276,12 +277,13 @@
+      arrive in increasing address order (slice_segment_order_is_valid()) and
+      decode_slice_unit_WPP() resets the progress of the rows it schedules
+      (GHSA-xp3h-6f5r-8cxp). */
+-  std::vector<context_model_table> ctx_models;  // TODO: move this into image ?
++  guard_reservation guard_wpp_model_bytes;
++  guard_vector<context_model_table> ctx_models;
+ 
+   /* Saved StatCoeff[] (persistent_rice_adaptation state) parallel to ctx_models.
+      Per HEVC RExt, this state must be carried across WPP CTB rows together
+      with the CABAC context. */
+-  std::vector<std::array<uint8_t, 4>> StatCoeff_models;
++  guard_vector<std::array<uint8_t, 4>> StatCoeff_models;
+ };
+ 
+ 
+@@ -305,6 +307,13 @@
+ 
+ class decoder_context : public base_context {
+  public:
++  // Declared first so the fixed reservation outlives all owned members.
++  guard_reservation guard_fixed;
++  de265_guard* guard_job = guard_current();
++  uint64_t guard_input_bytes = 0;
++  uint32_t guard_input_nals = 0, guard_sei_nals = 0;
++  bool guard_vps_seen = false, guard_sps_seen = false, guard_pps_seen = false;
++  bool guard_picture_seen = false;
+   decoder_context();
+   ~decoder_context();
+ 
+--- a/libde265/dpb.cc
++++ b/libde265/dpb.cc
+@@ -235,7 +235,9 @@
+     assert(dpb_size < 255);
+ 
+     free_image_buffer_idx = static_cast<uint8_t>(dpb_size);
+-    dpb.push_back(new de265_image);
++    auto image = std::make_unique<de265_image>();
++    dpb.push_back(image.get());
++    image.release();
+     err = DE265_OK;
+   }
+ 
+--- a/libde265/image.cc
++++ b/libde265/image.cc
+@@ -135,6 +135,11 @@
+   // the allocation size to a small value while fill_image() later writes the
+   // real (size_t) size -> heap buffer overflow (GHSA-vv8h-932h-7r86).
+   uint8_t* p[3] = { nullptr,nullptr,nullptr };
++  guard_reservation planes;
++  const uint64_t requested = uint64_t(luma_height) * luma_bpl + MEMORY_PADDING +
++      (img->get_chroma_format() == de265_chroma_mono ? 0 :
++       2 * (uint64_t(chroma_height) * chroma_bpl + MEMORY_PADDING));
++  planes.acquire(requested);
+   p[0] = static_cast<uint8_t*>(ALLOC_ALIGNED_16(static_cast<size_t>(luma_height) * luma_bpl + MEMORY_PADDING));
+   if (p[0]==nullptr) { alloc_failed=true; }
+ 
+@@ -151,6 +156,7 @@
+   }
+ 
+   if (alloc_failed) {
++    guard_fail(guard_current(), DE265_GUARD_OOM);
+     for (int i=0;i<3;i++)
+       if (p[i]) {
+         FREE_ALIGNED(p[i]);
+@@ -162,6 +168,7 @@
+   img->set_image_plane(0, p[0], luma_stride, nullptr);
+   img->set_image_plane(1, p[1], chroma_stride, nullptr);
+   img->set_image_plane(2, p[2], chroma_stride, nullptr);
++  img->guard_plane_bytes.swap(planes);
+ 
+   img->fill_image(0,0,0);
+ 
+@@ -177,6 +184,7 @@
+       FREE_ALIGNED(p);
+     }
+   }
++  img->guard_plane_bytes.reset();
+ }
+ 
+ 
+@@ -431,10 +439,14 @@
+         ctb_info.log2unitSize    != sps->Log2CtbSizeY)
+       {
+         delete[] ctb_progress;
++        ctb_progress = nullptr;
++        guard_progress_bytes.reset();
+ 
+         mem_alloc_success &= ctb_info.alloc(sps->PicWidthInCtbsY, sps->PicHeightInCtbsY,
+                                             sps->Log2CtbSizeY);
+ 
++        guard_progress_bytes.acquire(uint64_t(ctb_info.data_size) * sizeof(de265_progress_lock) + sizeof(size_t));
++        guard_tick(ctb_info.data_size);
+         ctb_progress = new de265_progress_lock[ ctb_info.data_size ];
+       }
+ 
+@@ -465,6 +477,8 @@
+ 
+ void de265_image::release()
+ {
++  guard_complete = false;
++  guard_decoded_ctbs = 0;
+   // free image memory
+ 
+   if (pixels[0])
+@@ -510,13 +524,13 @@
+       * bytes_per_pixel;
+ 
+   if (bytes_per_pixel == 1) {
+-    memset(pixels[channel], value, plane_bytes + MEMORY_PADDING);
++    guard_memset(pixels[channel], value, plane_bytes + MEMORY_PADDING);
+   }
+   else if ((value >> 8) == (value & 0xFF)) {
+     assert(bytes_per_pixel == 2);
+ 
+     // if we fill the same byte value to all bytes, we can still use memset()
+-    memset(pixels[channel], value & 0xFF, plane_bytes + MEMORY_PADDING);
++    guard_memset(pixels[channel], value & 0xFF, plane_bytes + MEMORY_PADDING);
+   }
+   else {
+     assert(bytes_per_pixel == 2);
+@@ -535,7 +549,7 @@
+ 
+     // copy first row into remaining rows
+     for (int y = 1; y < nRows; y++) {
+-      memcpy(pixels[channel] + y * row_width * 2, pixels[channel], row_width * 2);
++      guard_memcpy(pixels[channel] + y * row_width * 2, pixels[channel], row_width * 2);
+     }
+ 
+ #if MEMORY_PADDING > 0
+@@ -633,6 +647,7 @@
+ 
+ void de265_image::exchange_pixel_data_with(de265_image& b)
+ {
++  guard_plane_bytes.swap(b.guard_plane_bytes);
+   for (int i=0;i<3;i++) {
+     std::swap(pixels[i], b.pixels[i]);
+     std::swap(pixels_confwin[i], b.pixels_confwin[i]);
+@@ -707,6 +722,14 @@
+ 
+ void de265_image::wait_for_progress(thread_task* task, int ctbAddrRS, int progress)
+ {
++  if (decctx && decctx->guard_job) {
++    guard_tick(0);
++    if (ctbAddrRS < 0 || ctbAddrRS >= ctb_info.data_size ||
++        ctb_progress[ctbAddrRS].get_progress() < progress) {
++      guard_unsupported();
++    }
++    return;
++  }
+   if (task==nullptr) { return; }
+ 
+   de265_progress_lock* progresslock = &ctb_progress[ctbAddrRS];
+@@ -758,6 +781,7 @@
+   // --- reset CTB progresses ---
+ 
+   for (int i=0;i<ctb_info.data_size;i++) {
++    if ((i & 255) == 0) { guard_tick(std::min(ctb_info.data_size - i, 256)); }
+     ctb_progress[i].reset(CTB_PROGRESS_NONE);
+   }
+ }
+--- a/libde265/image.h
++++ b/libde265/image.h
+@@ -35,6 +35,7 @@
+ #include <atomic>
+ 
+ #include "libde265/de265.h"
++#include "libde265/scalpel-guard-internal.h"
+ #include "libde265/sps.h"
+ #include "libde265/pps.h"
+ #include "libde265/motion.h"
+@@ -89,15 +90,26 @@
+   ~MetaDataArray() { free(data); }
+ 
+   [[nodiscard]] bool alloc(int w,int h, uint8_t _log2unitSize) {
++    if (w <= 0 || h <= 0 || uint64_t(w) * h > INT32_MAX ||
++        uint64_t(w) * h > SIZE_MAX / sizeof(DataUnit)) {
++      guard_fail(guard_current(), DE265_GUARD_LIMIT);
++      return false;
++    }
+     int size = w*h;
+ 
+     if (size != data_size) {
+-      free(data);
+-      data = (DataUnit*)calloc(size, sizeof(DataUnit));
+-      if (data == nullptr) {
+-        data_size = 0;
++      guard_reservation replacement;
++      replacement.acquire(uint64_t(size) * sizeof(DataUnit));
++      std::unique_ptr<DataUnit, decltype(&free)> owner(
++          static_cast<DataUnit*>(malloc(size * sizeof(DataUnit))), &free);
++      if (!owner) {
++        guard_fail(guard_current(), DE265_GUARD_OOM);
+         return false;
+       }
++      guard_memset(owner.get(), 0, size * sizeof(DataUnit));
++      free(data);
++      data = owner.release();
++      guard_bytes.swap(replacement);
+       data_size = size;
+     }
+ 
+@@ -110,7 +122,7 @@
+   }
+ 
+   void clear() {
+-    if (data) memset(data, 0, sizeof(DataUnit) * data_size);
++    if (data) { guard_memset(data, 0, sizeof(DataUnit) * data_size); }
+   }
+ 
+   const DataUnit& get(int x,int y) const {
+@@ -149,6 +161,7 @@
+   int size() const { return data_size; }
+ 
+   // private:
++  guard_reservation guard_bytes;
+   DataUnit* data = nullptr;
+   int data_size = 0;
+   uint8_t log2unitSize = 0;
+@@ -199,6 +212,9 @@
+ 
+ 
+ struct de265_image {
++  guard_reservation guard_plane_bytes, guard_progress_bytes;
++  uint64_t guard_decoded_ctbs = 0;
++  bool guard_complete = false;
+   de265_image();
+   ~de265_image();
+ 
+--- a/libde265/nal-parser.cc
++++ b/libde265/nal-parser.cc
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+ #include <limits.h>
+ #include <utility>
++#include <algorithm>
+ 
+ #ifdef HAVE_CONFIG_H
+ #include "config.h"
+@@ -55,17 +56,22 @@
+       alloc_size = static_cast<int>(grow);
+     }
+ 
++    guard_reservation replacement;
++    replacement.acquire(alloc_size);
+     unsigned char* newbuffer = static_cast<unsigned char*>(malloc(alloc_size));
+     if (newbuffer == nullptr) {
++      guard_fail(guard_current(), DE265_GUARD_OOM);
+       return false;
+     }
++    std::unique_ptr<unsigned char, decltype(&free)> owner(newbuffer, &free);
+ 
+     if (nal_data != nullptr) {
+-      memcpy(newbuffer, nal_data, data_size);
++      guard_memcpy(newbuffer, nal_data, data_size);
+       free(nal_data);
+     }
+ 
+-    nal_data = newbuffer;
++    nal_data = owner.release();
++    guard_buffer_bytes.swap(replacement);
+     capacity = alloc_size;
+   }
+   return true;
+@@ -77,7 +83,7 @@
+     return false;
+   }
+   if (n > 0) {
+-    memcpy(nal_data + data_size, in_data, n);
++    guard_memcpy(nal_data + data_size, in_data, n);
+   }
+   data_size += n;
+   return true;
+@@ -89,7 +95,7 @@
+     return false;
+   }
+   if (n > 0) {
+-    memcpy(nal_data, in_data, n);
++    guard_memcpy(nal_data, in_data, n);
+   }
+   data_size = n;
+   return true;
+@@ -131,6 +137,7 @@
+   int zeros = 0;   // number of consecutive 0x00 bytes already written to output
+ 
+   for (int r=0; r<n; r++) {
++    if ((r & 4095) == 0) { guard_tick(std::min(n - r, 4096)); }
+     uint8_t b = d[r];
+ 
+     if (zeros >= 2 && b == 3) {
+--- a/libde265/nal-parser.h
++++ b/libde265/nal-parser.h
+@@ -77,7 +77,8 @@
+   int data_size = 0;
+   int capacity = 0;
+ 
+-  std::vector<uint32_t> skipped_bytes; // up to position[x], there were 'x' skipped bytes
++  guard_reservation guard_buffer_bytes;
++  guard_vector<uint32_t> skipped_bytes; // up to position[x], there were 'x' skipped bytes
+ };
+ 
+ 
+--- a/libde265/pps.cc
++++ b/libde265/pps.cc
+@@ -554,6 +554,7 @@
+   }
+ 
+ 
++  guard_admit_pps(*this, *ctx);
+   set_derived_values(sps.get());
+ 
+   pps_read = true;
+@@ -602,6 +603,7 @@
+ std::shared_ptr<const pps_scan_tables> compute_scan_tables(const pps_scan_key& k)
+ {
+   std::shared_ptr<pps_scan_tables> t = std::make_shared<pps_scan_tables>();
++  guard_tick(uint64_t(k.picSizeInCtbs) * 16 + uint64_t(k.picSizeInTbs) * 4);
+   t->CtbAddrRStoTS.resize(k.picSizeInCtbs);
+   t->CtbAddrTStoRS.resize(k.picSizeInCtbs);
+   t->TileId       .resize(k.picSizeInCtbs);
+@@ -614,6 +616,7 @@
+   for (int tileY=0; tileY<k.numTileRows; tileY++) {
+     for (int tileX=0; tileX<k.numTileCols; tileX++) {
+       for (int y=k.rowBd[tileY]; y<k.rowBd[tileY+1]; y++) {
++        guard_tick(uint64_t(k.picWidthInCtbs) * 4);
+         for (int x=k.colBd[tileX]; x<k.colBd[tileX+1]; x++) {
+           uint32_t ctbAddrRS = y * k.picWidthInCtbs + x;
+           t->CtbAddrRStoTS[ctbAddrRS] = ctbAddrTS;
+@@ -630,7 +633,8 @@
+ 
+   // 6.5.2 Z-scan order array initialization process.
+   const int shift = k.log2CtbSize - k.log2MinTrafo;
+-  for (int y=0; y<k.picHeightInTbs; y++)
++  for (int y=0; y<k.picHeightInTbs; y++) {
++    guard_tick(uint64_t(k.picWidthInTbs) * (shift + 1));
+     for (int x=0; x<k.picWidthInTbs; x++) {
+       int tbX = (x<<k.log2MinTrafo)>>k.log2CtbSize;
+       int tbY = (y<<k.log2MinTrafo)>>k.log2CtbSize;
+@@ -644,6 +648,7 @@
+       }
+       t->MinTbAddrZS[x + y*k.picWidthInTbs] = v + p;
+     }
++  }
+ 
+   return t;
+ }
+@@ -688,6 +693,7 @@
+ 
+ std::shared_ptr<const pps_scan_tables> get_pps_scan_tables(const pps_scan_key& key)
+ {
++  if (guard_current()) { return compute_scan_tables(key); }
+   pps_scan_cache* cache = g_pps_scan_cache.load(std::memory_order_acquire);
+   if (cache) return cache->get(key);
+   return compute_scan_tables(key);  // library not initialized: compute without caching
+--- a/libde265/pps.h
++++ b/libde265/pps.h
+@@ -22,6 +22,7 @@
+ #define DE265_PPS_H
+ 
+ #include "libde265/bitstream.h"
++#include "libde265/scalpel-guard-internal.h"
+ #include "libde265/sps.h" // for scaling list only
+ 
+ #include <vector>
+@@ -63,11 +64,11 @@
+ // recomputing the (potentially large) MinTbAddrZS table once per decoder when
+ // many contexts decode images of the same geometry (e.g. libheif tile grids).
+ struct pps_scan_tables {
+-  std::vector<uint32_t> CtbAddrRStoTS; // #CTBs
+-  std::vector<uint32_t> CtbAddrTStoRS; // #CTBs
+-  std::vector<uint32_t> TileId;        // #CTBs  // index in tile-scan order
+-  std::vector<uint32_t> TileIdRS;      // #CTBs  // index in raster-scan order
+-  std::vector<uint32_t> MinTbAddrZS;   // #TBs   [x + y*PicWidthInTbsY]
++  guard_vector<uint32_t> CtbAddrRStoTS; // #CTBs
++  guard_vector<uint32_t> CtbAddrTStoRS; // #CTBs
++  guard_vector<uint32_t> TileId;        // #CTBs  // index in tile-scan order
++  guard_vector<uint32_t> TileIdRS;      // #CTBs  // index in raster-scan order
++  guard_vector<uint32_t> MinTbAddrZS;   // #TBs   [x + y*PicWidthInTbsY]
+ };
+ 
+ // Library-scope scan-table cache lifecycle, tied to de265_init() / de265_free()
+--- a/libde265/sao.cc
++++ b/libde265/sao.cc
+@@ -23,6 +23,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <memory>
+ 
+ 
+ template <class pixel_t>
+@@ -335,11 +336,11 @@
+   size_t lumaImageSize   = static_cast<size_t>(img->get_image_stride(0)) * img->get_height(0) * img->get_bytes_per_pixel(0);
+   size_t chromaImageSize = static_cast<size_t>(img->get_image_stride(1)) * img->get_height(1) * img->get_bytes_per_pixel(1);
+ 
+-  uint8_t* inputCopy = new uint8_t[ std::max(lumaImageSize, chromaImageSize) ];
+-  if (inputCopy == nullptr) {
+-    img->decctx->add_warning(DE265_WARNING_CANNOT_APPLY_SAO_OUT_OF_MEMORY,false);
+-    return;
+-  }
++  guard_reservation scratch;
++  scratch.acquire(std::max(lumaImageSize, chromaImageSize));
++  guard_tick(std::max(lumaImageSize, chromaImageSize));
++  auto copy_owner = std::make_unique<uint8_t[]>(std::max(lumaImageSize, chromaImageSize));
++  uint8_t* inputCopy = copy_owner.get();
+ 
+ 
+   int nChannels = 3;
+@@ -350,14 +351,16 @@
+     ptrdiff_t stride = img->get_image_stride(cIdx);
+     int height = img->get_height(cIdx);
+ 
+-    memcpy(inputCopy, img->get_image_plane(cIdx), static_cast<size_t>(stride) * height * img->get_bytes_per_pixel(cIdx));
+-
+-    for (int yCtb=0; yCtb<sps.PicHeightInCtbsY; yCtb++)
++    guard_memcpy(inputCopy, img->get_image_plane(cIdx), static_cast<size_t>(stride) * height * img->get_bytes_per_pixel(cIdx));
++
++    for (int yCtb=0; yCtb<sps.PicHeightInCtbsY; yCtb++) {
++      guard_tick(uint64_t(sps.PicWidthInCtbsY) * sps.CtbSizeY * sps.CtbSizeY);
+       for (int xCtb=0; xCtb<sps.PicWidthInCtbsY; xCtb++)
+         {
+           const slice_segment_header* shdr = img->get_SliceHeaderCtb(xCtb,yCtb);
+           if (shdr==nullptr) {
+-	    delete[] inputCopy;
++
++            if (guard_current()) { guard_unsupported(); }
+ 	    return;
+ 	  }
+ 
+@@ -376,9 +379,9 @@
+                       img->get_image_plane(cIdx), img->get_image_stride(cIdx));
+           }
+         }
+-  }
+-
+-  delete[] inputCopy;
++    }
++  }
++
+ }
+ 
+ 
+--- /dev/null
++++ b/libde265/scalpel-guard-internal.h
+@@ -0,0 +1,102 @@
++#ifndef LIBDE265_SCALPEL_GUARD_INTERNAL_H
++#define LIBDE265_SCALPEL_GUARD_INTERNAL_H
++
++#include "scalpel-guard.h"
++#include <cstddef>
++#include <memory>
++#include <utility>
++#include <vector>
++
++class seq_parameter_set;
++class pic_parameter_set;
++class decoder_context;
++struct guard_abort {};
++
++de265_guard* guard_current() noexcept;
++de265_guard* guard_set_current(de265_guard*) noexcept;
++void guard_fail(de265_guard*, de265_guard_status) noexcept;
++void guard_tick(uint64_t);
++[[noreturn]] void guard_unsupported();
++void guard_reserve(de265_guard*, uint64_t);
++void guard_release(de265_guard*, uint64_t) noexcept;
++void guard_decoder_freed(de265_guard*) noexcept;
++void guard_admit_sps(const seq_parameter_set&, decoder_context&);
++void guard_admit_pps(const pic_parameter_set&, decoder_context&);
++void guard_memset(void*, int, size_t);
++void guard_memcpy(void*, const void*, size_t);
++
++class guard_scope {
++ public:
++  explicit guard_scope(de265_guard* job) : previous(guard_set_current(job)) {}
++  ~guard_scope() { guard_set_current(previous); }
++ private:
++  de265_guard* previous;
++};
++
++class guard_reservation {
++ public:
++  guard_reservation() = default;
++  ~guard_reservation() { reset(); }
++  guard_reservation(const guard_reservation&) = delete;
++  guard_reservation& operator=(const guard_reservation&) = delete;
++  guard_reservation(guard_reservation&& other) noexcept { swap(other); }
++  guard_reservation& operator=(guard_reservation&& other) noexcept {
++    reset();
++    swap(other);
++    return *this;
++  }
++  void acquire(uint64_t size) {
++    reset();
++    de265_guard* current = guard_current();
++    guard_reserve(current, size);
++    job = current;
++    bytes = size;
++  }
++  void reset() noexcept {
++    guard_release(job, bytes);
++    job = nullptr;
++    bytes = 0;
++  }
++  void swap(guard_reservation& other) noexcept {
++    std::swap(job, other.job);
++    std::swap(bytes, other.bytes);
++  }
++ private:
++  de265_guard* job = nullptr;
++  uint64_t bytes = 0;
++};
++
++// Explicit allocator on selected codec containers, never an operator-new hook.
++template<class T> class guard_allocator {
++ public:
++  using value_type = T;
++  using propagate_on_container_move_assignment = std::true_type;
++  using propagate_on_container_swap = std::true_type;
++  de265_guard* job = guard_current();
++  guard_allocator() noexcept = default;
++  template<class U> guard_allocator(const guard_allocator<U>& other) noexcept : job(other.job) {}
++  T* allocate(size_t count) {
++    if (count > SIZE_MAX / sizeof(T)) {
++      guard_fail(job, DE265_GUARD_LIMIT);
++      throw std::bad_alloc();
++    }
++    const uint64_t bytes = count * sizeof(T);
++    guard_reserve(job, bytes);
++    try {
++      return std::allocator<T>{}.allocate(count);
++    } catch (...) {
++      guard_release(job, bytes);
++      guard_fail(job, DE265_GUARD_OOM);
++      throw;
++    }
++  }
++  void deallocate(T* p, size_t count) noexcept {
++    std::allocator<T>{}.deallocate(p, count);
++    guard_release(job, count * sizeof(T));
++  }
++  template<class U> bool operator==(const guard_allocator<U>& other) const noexcept { return job == other.job; }
++  template<class U> bool operator!=(const guard_allocator<U>& other) const noexcept { return job != other.job; }
++};
++template<class T> using guard_vector = std::vector<T, guard_allocator<T>>;
++
++#endif
+--- /dev/null
++++ b/libde265/scalpel-guard.cc
+@@ -0,0 +1,247 @@
++#include "scalpel-guard-internal.h"
++#include "decctx.h"
++#include "sps.h"
++#include "pps.h"
++#include "slice.h"
++#include "util.h"
++#include <algorithm>
++#include <cstring>
++#include <new>
++#include <thread>
++
++struct de265_guard {
++  uint64_t max_bytes, max_work, max_pixels;
++  uint32_t max_items;
++  de265_guard_stop_fn stop;
++  void* user;
++  std::thread::id owner = std::this_thread::get_id();
++  de265_guard_status status = DE265_GUARD_OK;
++  uint64_t live = sizeof(de265_guard), peak = sizeof(de265_guard);
++  uint64_t work = 0, pixels = 0;
++  uint32_t items = 0, contexts = 0;
++};
++
++static thread_local de265_guard* current_job = nullptr;
++de265_guard* guard_current() noexcept { return current_job; }
++de265_guard* guard_set_current(de265_guard* job) noexcept {
++  de265_guard* old = current_job;
++  current_job = job;
++  return old;
++}
++void guard_fail(de265_guard* job, de265_guard_status status) noexcept {
++  if (job && job->status == DE265_GUARD_OK) {
++    job->status = status;
++  }
++}
++static void guard_check(de265_guard* job) {
++  if (!job) { return; }
++  if (job->owner != std::this_thread::get_id()) {
++    guard_fail(job, DE265_GUARD_UNSUPPORTED);
++  }
++  if (job->status == DE265_GUARD_OK && job->stop && job->stop(job->user)) {
++    guard_fail(job, DE265_GUARD_CANCEL);
++  }
++  if (job->status != DE265_GUARD_OK) { throw guard_abort{}; }
++}
++void guard_tick(uint64_t units) {
++  de265_guard* job = guard_current();
++  guard_check(job);
++  if (!job) { return; }
++  if (units > job->max_work - job->work) {
++    guard_fail(job, DE265_GUARD_LIMIT);
++    throw guard_abort{};
++  }
++  job->work += units;
++}
++void guard_reserve(de265_guard* job, uint64_t bytes) {
++  guard_check(job);
++  if (!job) { return; }
++  if (job->live > job->max_bytes || bytes > job->max_bytes - job->live) {
++    guard_fail(job, DE265_GUARD_LIMIT);
++    throw guard_abort{};
++  }
++  job->live += bytes;
++  job->peak = std::max(job->peak, job->live);
++}
++void guard_release(de265_guard* job, uint64_t bytes) noexcept {
++  if (job) {
++    if (bytes > job->live) {
++      guard_fail(job, DE265_GUARD_UNSUPPORTED);
++      return;
++    }
++    job->live -= bytes;
++  }
++}
++void guard_decoder_freed(de265_guard* job) noexcept {
++  if (job && job->contexts) { --job->contexts; }
++}
++void guard_memset(void* data, int value, size_t size) {
++  auto* p = static_cast<unsigned char*>(data);
++  while (size) {
++    const size_t n = std::min<size_t>(size, 65536);
++    guard_tick(n);
++    std::memset(p, value, n);
++    p += n;
++    size -= n;
++  }
++}
++void guard_memcpy(void* data, const void* source, size_t size) {
++  auto* p = static_cast<unsigned char*>(data);
++  const auto* q = static_cast<const unsigned char*>(source);
++  while (size) {
++    const size_t n = std::min<size_t>(size, 65536);
++    guard_tick(n);
++    std::memcpy(p, q, n);
++    p += n;
++    q += n;
++    size -= n;
++  }
++}
++
++[[noreturn]] void guard_unsupported() {
++  guard_fail(guard_current(), DE265_GUARD_UNSUPPORTED);
++  throw guard_abort{};
++}
++void guard_admit_sps(const seq_parameter_set& sps, decoder_context& ctx) {
++  const uint64_t pixels = uint64_t(sps.pic_width_in_luma_samples) * sps.pic_height_in_luma_samples;
++  if (ctx.param_security_limits.max_image_size_pixels &&
++      pixels > ctx.param_security_limits.max_image_size_pixels) {
++    if (ctx.guard_job) {
++      guard_fail(ctx.guard_job, DE265_GUARD_LIMIT);
++      throw guard_abort{};
++    }
++    return;
++  }
++  if (!ctx.guard_job) { return; }
++  guard_tick(0);
++  if (sps.chroma_format_idc > 1 || sps.separate_colour_plane_flag ||
++      (sps.bit_depth_luma != 8 && sps.bit_depth_luma != 10) ||
++      (sps.chroma_format_idc && sps.bit_depth_chroma != sps.bit_depth_luma) ||
++      sps.sps_max_sub_layers != 1 ||
++      sps.sps_extension_present_flag || sps.long_term_ref_pics_present_flag) {
++    guard_unsupported();
++  }
++  de265_guard* job = ctx.guard_job;
++  if (!pixels || sps.pic_width_in_luma_samples > 8192 ||
++      sps.pic_height_in_luma_samples > 8192 || pixels > job->max_pixels - job->pixels) {
++    guard_fail(job, DE265_GUARD_LIMIT);
++    throw guard_abort{};
++  }
++  job->pixels += pixels;
++  guard_tick(pixels);
++}
++void guard_admit_pps(const pic_parameter_set& pps, decoder_context& ctx) {
++  if (!ctx.guard_job) { return; }
++  guard_tick(0);
++  if (pps.tiles_enabled_flag ||
++      pps.dependent_slice_segments_enabled_flag || pps.pps_extension_flag) {
++    guard_unsupported();
++  }
++  const auto& sps = *pps.sps;
++  const uint64_t pixels = uint64_t(sps.pic_width_in_luma_samples) * sps.pic_height_in_luma_samples;
++  if (ctx.param_security_limits.max_image_size_pixels &&
++      pixels > ctx.param_security_limits.max_image_size_pixels) {
++    guard_fail(ctx.guard_job, DE265_GUARD_LIMIT);
++    throw guard_abort{};
++  }
++}
++
++extern "C" {
++unsigned de265_guard_version(void) { return DE265_SCALPEL_GUARD_VERSION; }
++de265_guard* de265_guard_begin(uint64_t bytes, uint64_t work, uint64_t pixels,
++                              uint32_t items, de265_guard_stop_fn stop, void* user) {
++  auto* job = new (std::nothrow) de265_guard;
++  if (!job) { return nullptr; }
++  job->max_bytes = bytes;
++  job->max_work = work;
++  job->max_pixels = pixels;
++  job->max_items = items;
++  job->stop = stop;
++  job->user = user;
++  if (bytes < sizeof(*job) || !work || !pixels || !items) { job->status = DE265_GUARD_LIMIT; }
++#ifdef DE265_LOGGING
++  guard_fail(job, DE265_GUARD_UNSUPPORTED);
++#endif
++  return job;
++}
++de265_decoder_context* de265_guard_new_decoder(de265_guard* job) {
++  if (!job) { return nullptr; }
++  guard_scope scope(job);
++  try {
++    guard_tick(0);
++    if (job->contexts) { guard_unsupported(); }
++    if (job->items >= job->max_items) {
++      guard_fail(job, DE265_GUARD_LIMIT);
++      return nullptr;
++    }
++    // Small bounded structures are reserved up front; large arrays/planes/NAL
++    // buffers and table-vector capacities are separately charged at allocation.
++    const uint64_t fixed = 2 * 1024 * 1024 + sizeof(decoder_context) +
++        sizeof(de265_image) + sizeof(image_unit) + sizeof(video_parameter_set) +
++        sizeof(seq_parameter_set) + sizeof(pic_parameter_set) +
++        256 * (sizeof(slice_segment_header) + sizeof(slice_unit) + sizeof(NAL_unit) +
++               2 * (CONTEXT_MODEL_TABLE_LENGTH * sizeof(context_model) + sizeof(int))) +
++        sizeof(thread_context);
++    guard_reservation reservation;
++    reservation.acquire(fixed);
++    guard_tick(65536); // Bounded library/context initialization allowance.
++    de265_decoder_context* decoder = de265_new_decoder();
++    if (!decoder) {
++      guard_fail(job, DE265_GUARD_OOM);
++      return nullptr;
++    }
++    auto* ctx = reinterpret_cast<decoder_context*>(decoder);
++    ctx->guard_fixed.swap(reservation);
++    ++job->contexts;
++    ++job->items;
++    return decoder;
++  } catch (const guard_abort&) {
++    return nullptr;
++  } catch (const std::bad_alloc&) {
++    guard_fail(job, DE265_GUARD_OOM);
++    return nullptr;
++  }
++}
++de265_guard_status de265_guard_get_status(const de265_guard* job) {
++  return job ? job->status : DE265_GUARD_OOM;
++}
++uint64_t de265_guard_work_used(const de265_guard* job) { return job ? job->work : 0; }
++uint64_t de265_guard_pixels_used(const de265_guard* job) { return job ? job->pixels : 0; }
++uint64_t de265_guard_live_bytes(const de265_guard* job) { return job ? job->live : 0; }
++uint64_t de265_guard_peak_bytes(const de265_guard* job) { return job ? job->peak : 0; }
++int de265_guard_picture_info(de265_decoder_context* decoder, const de265_image* image,
++                             de265_guard_image_info* info) {
++  if (!decoder || !image) { return 0; }
++  auto* ctx = reinterpret_cast<decoder_context*>(decoder);
++  if (!ctx->guard_job || image->decctx != ctx ||
++      ctx->guard_job->status != DE265_GUARD_OK || !image->guard_complete ||
++      image->integrity != INTEGRITY_CORRECT) { return 0; }
++  const auto& sps = image->get_sps();
++  if (info) {
++    info->width = sps.pic_width_in_luma_samples;
++    info->height = sps.pic_height_in_luma_samples;
++    info->bit_depth = sps.BitDepth_Y;
++    info->chroma_format = sps.chroma_format_idc;
++    info->decoded_ctbs = image->guard_decoded_ctbs;
++    info->total_ctbs = sps.PicSizeInCtbsY;
++  }
++  return image->guard_decoded_ctbs == sps.PicSizeInCtbsY;
++}
++int de265_guard_picture_complete(de265_decoder_context* decoder, const de265_image* image) {
++  return de265_guard_picture_info(decoder, image, nullptr);
++}
++de265_guard_status de265_guard_end(de265_guard* job) {
++  if (!job) { return DE265_GUARD_OOM; }
++  if (job->contexts) {
++    guard_fail(job, DE265_GUARD_UNSUPPORTED);
++    return job->status;
++  }
++  if (job->live != sizeof(*job)) {
++    guard_fail(job, DE265_GUARD_UNSUPPORTED);
++    return job->status; // Keep allocator owner alive if an internal charge remains.
++  }
++  const auto status = job->status;
++  delete job;
++  return status;
++}
++}
+--- /dev/null
++++ b/libde265/scalpel-guard.h
+@@ -0,0 +1,71 @@
++/* Private Scalpel/libde265 interface. Not part of the upstream public ABI. */
++#ifndef LIBDE265_SCALPEL_GUARD_H
++#define LIBDE265_SCALPEL_GUARD_H
++
++#include <stdint.h>
++#include "de265.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DE265_SCALPEL_GUARD_VERSION 2u
++
++typedef struct de265_guard de265_guard;
++typedef int (*de265_guard_stop_fn)(void *);
++
++typedef enum {
++  DE265_GUARD_OK = 0,
++  DE265_GUARD_LIMIT = 1,
++  DE265_GUARD_CANCEL = 2,
++  DE265_GUARD_OOM = 3,
++  DE265_GUARD_UNSUPPORTED = 4
++} de265_guard_status;
++
++typedef struct {
++  uint32_t width;
++  uint32_t height;
++  uint32_t bit_depth;
++  uint32_t chroma_format;
++  uint64_t decoded_ctbs;
++  uint64_t total_ctbs;
++} de265_guard_image_info;
++
++LIBDE265_API unsigned de265_guard_version(void);
++
++/* One job per candidate, serialized on one caller thread. All budgets must be
++ * nonzero. NULL means allocation failure; otherwise inspect sticky status.
++ * stop(user) != 0 requests cancellation and must not reenter the codec. */
++LIBDE265_API de265_guard *de265_guard_begin(
++    uint64_t max_requested_bytes, uint64_t max_work_units,
++    uint64_t max_decoded_pixels, uint32_t max_items,
++    de265_guard_stop_fn stop, void *user);
++
++/* Binds before construction. One live decoder per job; fresh decoder per item.
++ * Use ordinary push_NAL/flush/decode/free APIs thereafter. No worker threads,
++ * byte-stream ingestion, custom image allocator, or decoder reset is supported.
++ * A NULL result latches status on the job. No ambient host allocator override. */
++LIBDE265_API de265_decoder_context *de265_guard_new_decoder(de265_guard *);
++LIBDE265_API de265_guard_status de265_guard_get_status(const de265_guard *);
++LIBDE265_API uint64_t de265_guard_work_used(const de265_guard *);
++LIBDE265_API uint64_t de265_guard_pixels_used(const de265_guard *);
++LIBDE265_API uint64_t de265_guard_live_bytes(const de265_guard *);
++LIBDE265_API uint64_t de265_guard_peak_bytes(const de265_guard *);
++
++/* True only for this decoder's image after verified, nonduplicated pre-filter
++ * CTB coverage, completed filters, CORRECT integrity and an OK guard. Output
++ * geometry comes from parsed SPS, not container metadata. */
++LIBDE265_API int de265_guard_picture_complete(
++    de265_decoder_context *, const struct de265_image *);
++LIBDE265_API int de265_guard_picture_info(
++    de265_decoder_context *, const struct de265_image *, de265_guard_image_info *);
++
++/* Call only after all item decoders are freed. Returns final sticky status and
++ * destroys the job. With a live decoder it instead latches UNSUPPORTED and
++ * retains the job, so the caller can free the decoder and then call end. */
++LIBDE265_API de265_guard_status de265_guard_end(de265_guard *);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- a/libde265/sei.cc
++++ b/libde265/sei.cc
+@@ -165,6 +165,7 @@
+   if (bit_depth<=8) {
+     for (int y=0; y<h; y++)
+       for(int x=0; x<w; x++) {
++        if (x == 0) { guard_tick(w); }
+         uint8_t xorMask = ( x & 0xFF ) ^ ( y & 0xFF ) ^ ( x  >>  8 ) ^ ( y  >>  8 );
+         sum += data[y*stride + x] ^ xorMask;
+       }
+@@ -174,6 +175,7 @@
+     ptrdiff_t stride16 = stride / 2;
+     for (int y=0; y<h; y++)
+       for(int x=0; x<w; x++) {
++        if (x == 0) { guard_tick(uint64_t(w) * 2); }
+         uint8_t xorMask = ( x & 0xFF ) ^ ( y & 0xFF ) ^ ( x  >>  8 ) ^ ( y  >>  8 );
+         sum += (data16[y*stride16 + x] & 0xFF) ^ xorMask;
+         sum += (data16[y*stride16 + x] >> 8)   ^ xorMask;
+@@ -235,6 +237,7 @@
+   crc = crc_process_byte_parallel(crc, 0);
+ 
+   for (int y=0; y<h; y++) {
++    guard_tick(uint64_t(w) * ((bit_depth + 7) / 8));
+     raw_hash_data::data_chunk chunk;
+ 
+     if (bit_depth>8)
+@@ -259,6 +262,7 @@
+   raw_hash_data raw_data(w,stride);
+ 
+   for (int y=0; y<h; y++) {
++    guard_tick(uint64_t(w) * ((bit_depth + 7) / 8));
+     raw_hash_data::data_chunk chunk;
+ 
+     if (bit_depth>8)
+@@ -371,6 +375,7 @@
+   uint16_t payload_type = 0;
+   for (;;)
+     {
++      guard_tick(1);
+       uint8_t byte = static_cast<uint8_t>(reader->get_bits(8));
+ 
+       if (std::numeric_limits<uint16_t>::max() - byte < payload_type) {
+@@ -386,6 +391,7 @@
+   uint32_t payload_size = 0;
+   for (;;)
+     {
++      guard_tick(1);
+       uint32_t byte = reader->get_bits(8);
+ 
+       if (MAX_SEI_SIZE - byte < payload_size) {
+--- a/libde265/slice.cc
++++ b/libde265/slice.cc
+@@ -4836,6 +4836,12 @@
+       return Decode_Error;
+     }
+ 
++    if (tctx->decctx->guard_job) {
++      if (tctx->img->ctb_progress[ctbx + ctby * ctbW].get_progress() >= CTB_PROGRESS_PREFILTER) {
++        guard_unsupported();
++      }
++      guard_tick(uint64_t(sps.CtbSizeY) * sps.CtbSizeY);
++    }
+     read_coding_tree_unit(tctx);
+ 
+ 
+@@ -4888,6 +4894,7 @@
+     }
+ 
+     tctx->img->ctb_progress[ctbx + ctby * ctbW].set_progress(CTB_PROGRESS_PREFILTER);
++    if (tctx->decctx->guard_job) { ++tctx->img->guard_decoded_ctbs; }
+ 
+     //printf("%p: decoded %d|%d\n",tctx, ctby,ctbx);
+ 
+@@ -5183,6 +5190,9 @@
+     }
+   } while (true);
+ 
++  if (tctx->decctx->guard_job && result == Decode_Error) {
++    return DE265_ERROR_UNSPECIFIED_DECODING_ERROR;
++  }
+   return DE265_OK;
+ }
+ 
+--- a/libde265/slice.h
++++ b/libde265/slice.h
+@@ -26,6 +26,7 @@
+ 
+ #include "libde265/cabac.h"
+ #include "libde265/de265.h"
++#include "libde265/scalpel-guard-internal.h"
+ #include "libde265/util.h"
+ #include "libde265/refpic.h"
+ #include "libde265/threads.h"
+@@ -220,7 +221,7 @@
+ 
+   uint32_t num_entry_point_offsets;
+   int      offset_len;
+-  std::vector<uint32_t> entry_point_offset;
++  guard_vector<uint32_t> entry_point_offset;
+ 
+   int  slice_segment_header_extension_length;
+ 
+--- a/libde265/vps.cc
++++ b/libde265/vps.cc
+@@ -169,6 +169,7 @@
+ 
+   for (int i=1; i <= vps_num_layer_sets-1; i++)
+     {
++      guard_tick(vps_max_layer_id + 1);
+       layer_id_included_flag[i].resize(vps_max_layer_id+1);
+ 
+       for (int j=0; j <= vps_max_layer_id; j++)

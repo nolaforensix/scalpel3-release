@@ -51,8 +51,10 @@
 #define ASF_SIMPLE_INDEX_ENTRY_SIZE UINT64_C(6)
 #define ASF_MINIMUM_SIZE \
   (ASF_HEADER_FIXED_SIZE + ASF_FILE_PROPERTIES_SIZE + ASF_DATA_FIXED_SIZE)
-// Default recovery ceiling, not a format limit; raise deliberately for larger files.
+// scalpelconf.c supplies the production recovery ceiling, not a format limit.
+#ifndef ASF_MAXIMUM_SIZE
 #define ASF_MAXIMUM_SIZE UINT64_C(268435456)
+#endif
 #define ASF_MAXIMUM_HEADER_SIZE UINT64_C(268435456)
 #define ASF_MAXIMUM_PACKET_SIZE UINT32_C(67108864)
 #define ASF_MAXIMUM_HEADER_OBJECTS UINT32_C(1048576)

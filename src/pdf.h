@@ -22431,11 +22431,14 @@ static int64_t pdf_reassembly_get_block_choice_from(CarveInfo *candidate,
             tmp = (char*)pdf_stream_read_block(scalpel_state.filemirror, block_choice + 1);
             memcpy(&data[scalpel_state.blocksize], tmp, scalpel_state.blocksize);
             free(tmp);
-            int32_t search_offset = endstream_local_offset;
-            while (search_offset < (int32_t)(scalpel_state.blocksize * 2) &&
-                   isspace((unsigned char)data[search_offset]))
+            int64_t search_offset = endstream_local_offset;
+            while (search_offset >= 0 &&
+                   search_offset < (int64_t)scalpel_state.blocksize * 2 &&
+                   isspace((unsigned char)data[search_offset])) {
                 search_offset++;
-            if(search_offset + 9 <= (int32_t)(scalpel_state.blocksize * 2) &&
+            }
+            if(search_offset >= 0 &&
+               search_offset + 9 <= (int64_t)scalpel_state.blocksize * 2 &&
                !memcmp(&data[search_offset], "endstream", 9)){
                 free(data);
                 if (target_slot >= 0 &&

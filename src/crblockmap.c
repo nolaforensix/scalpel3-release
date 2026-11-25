@@ -178,7 +178,7 @@ int main(int argc, char *argv[]) {
     case 'j':
       errno = 0;
       temp = strtoll(optarg, &endptr, 10);
-      if (errno != 0 || *endptr != '\0' || temp < 0) {
+      if (errno != 0 || endptr == optarg || *endptr != '\0' || temp < 0) {
         fprintf(stderr, "\nERROR: Start block for -j option must be >= 0.  Aborting.\n");
         fprintf(stderr, "%s", BLACK);
         exit(-1);
@@ -190,7 +190,7 @@ int main(int argc, char *argv[]) {
     case 'k':
       errno = 0;
       temp = strtoll(optarg, &endptr, 10);
-      if (errno != 0 || *endptr != '\0' || temp < 0) {
+      if (errno != 0 || endptr == optarg || *endptr != '\0' || temp < 0) {
         fprintf(stderr, "\nERROR: End block for -k option must be >= 0.  Aborting.\n");
         fprintf(stderr, "%s", BLACK);
         exit(-1);
@@ -202,8 +202,12 @@ int main(int argc, char *argv[]) {
     case 'q':
       errno = 0;
       temp = strtol(optarg, &endptr, 10);
-      if (errno != 0 || *endptr != '\0' || temp < 512 || temp > UINT32_MAX || temp % 512) {
-        fprintf(stderr, "\nERROR: blocksize for -q option must be between 512 and 4294967295 and a multiple of 512.  Aborting.\n");
+      if (errno != 0 || endptr == optarg || *endptr != '\0' || temp < 512
+          || temp > SCALPEL_MAX_BLOCK_SIZE || temp % 512) {
+        fprintf(stderr,
+                "\nERROR: blocksize for -q option must be between 512 and %" PRIu32
+                " and a multiple of 512.  Aborting.\n",
+                SCALPEL_MAX_BLOCK_SIZE);
         fprintf(stderr, "%s", BLACK);
         exit(-1);
       }
@@ -216,6 +220,14 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "%s", BLACK);
       exit(-1);
     }
+  }
+
+  if (argc - optind > 2) {
+    usage();
+    fprintf(stderr, "%s", RED);
+    fprintf(stderr, "\nERROR: <imgfilename> and <blockmapfilename> must be the last two command line arguments. Aborting.\n");
+    fprintf(stderr, "%s", BLACK);
+    return -1;
   }
 
   if (argc - optind < 2) {

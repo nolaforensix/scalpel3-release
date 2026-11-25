@@ -166,9 +166,14 @@ static inline bool bucket_reserve(struct oa_bucket *b, size_t need) {
   if (need <= b->cap) {
     return true;
   }
-  size_t ncap = b->cap ? b->cap * 2 : 4;
+  const size_t maxcap = SIZE_MAX / sizeof(oa_kv);
+  if (need > maxcap) {
+    return false;
+  }
+  // Most full-hash buckets contain one key. Grow only for actual collisions.
+  size_t ncap = b->cap ? b->cap : 1;
   while (ncap < need) {
-    ncap *= 2;
+    ncap = ncap > maxcap / 2 ? maxcap : ncap * 2;
   }
   oa_kv *tmp = (oa_kv *)realloc(b->items, ncap * sizeof(oa_kv));
   if (! tmp) {

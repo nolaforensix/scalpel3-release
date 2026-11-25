@@ -36,6 +36,22 @@
 static bool is_path_separator(char c);
 
 
+// Saturate before multiplying so a large restored or accumulated run cannot wrap.
+uint64_t scalpel_next_gallop(uint64_t current, uint64_t factor, uint64_t limit) {
+
+  if (! factor || ! limit) {
+    return 0;
+  }
+  if (! current) {
+    return factor < limit ? factor : limit;
+  }
+  if (current > limit / factor) {
+    return limit;
+  }
+  return current * factor;
+}
+
+
 // Save or restore MoDiCo's effective ranking metadata without an inference session.
 // num_specs must already be restored. Leave existing state intact on read failure.
 // Shared by scalpel3 and mergecps so both use the same checkpoint representation.
@@ -265,7 +281,7 @@ static bool checkpoint_sync_fd(int fd) {
 }
 
 
-static bool checkpoint_sync_directory(const char *directory) {
+bool checkpoint_sync_directory(const char *directory) {
 
   int fd = open(directory, O_RDONLY);
   int saved_errno = 0;

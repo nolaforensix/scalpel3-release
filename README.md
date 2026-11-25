@@ -150,6 +150,37 @@ Once this step is performed, changes to source files in the src directory requir
 executed to rebuild scalpel3 and all associated utilities, including blockmapfs.  New releases
 ALWAYS require running the init script again.
 
+# Graphics Recovery
+
+Scalpel3 supports JPG, PNG, GIF, BMP, TIFF and HEIC recovery. The installer
+builds a checksum-pinned HEIC decoder with resource and interruption safeguards,
+without replacing system codecs. Manual builds must configure this decoder
+with `--with-heic=PREFIX` to enable HEIC; the installer supplies the prefix.
+
+Some fragmented BMP and TIFF reconstructions remain non-covering candidates
+because their content cannot be sufficiently verified. Successful decoding does
+not establish that every fragment belongs to the same original image. See
+[Known Limitations](KNOWN_LIMITATIONS.md) for the remaining accuracy limitations.
+
+# Non-Aligned Headers
+
+By default, file headers must begin at a carving block boundary. Add `-E` to also
+look for complete, physically contiguous files beginning inside a block. These
+files are written under `UNALIGNED/<type>` without covering or reserving their
+source blocks, so they do not prevent recovery of an enclosing file. The option
+can recover embedded files and increases the number of headers examined.
+
+Each output has a `.BYTERANGE.txt` record containing its physical byte offset,
+length, block size and SHA-256. This record is always written, even without `-b`.
+Existing file and candidate validators determine whether a file is complete;
+partial files and layouts needing fragmented reassembly are not written by this
+pass. Types requiring aligned block evidence may not produce unaligned outputs.
+Normal aligned recovery continues afterward. Checkpoint restore retains `-E`
+and its progress; do not repeat the option with `-R`.
+
+This update changes the checkpoint format. Complete older checkpointed runs
+with their original executable rather than restoring them with the new build.
+
 # Testing
 
 To test your installation, navigate to the src directory and then issue this command:

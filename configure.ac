@@ -112,6 +112,10 @@ AC_CHECK_LIB([crypto], [CRYPTO_new_ex_data], [], [AC_MSG_ERROR([scalpel3 require
 AC_CHECK_LIB([z], [compress2], [], [AC_MSG_ERROR([scalpel3 requires a libz-compatible 'zlib-ng'.])])
 AC_SEARCH_LIBS([jpeg_finish_decompress], [jpegturbo turbojpeg jpeg], [], [AC_MSG_ERROR(scalpel3 requires 'libjpeg-turbo'.)])
 AC_CHECK_LIB([png], [png_set_mem_fn], [], [AC_MSG_ERROR(scalpel3 requires 'libpng'.)])
+AC_CHECK_HEADER([tiffio.h], [], [AC_MSG_ERROR([scalpel3 requires the libtiff development headers.])])
+AC_CHECK_LIB([tiff], [TIFFClientOpenExt], [], [AC_MSG_ERROR([scalpel3 requires libtiff with per-handle error reporting.])])
+AC_CHECK_FUNCS([TIFFOpenOptionsSetMaxCumulatedMemAlloc], [],
+  [AC_MSG_ERROR([scalpel3 requires libtiff 4.6.1 or later with cumulative allocation limits.])])
 AC_CHECK_LIB([pcre2-8], [pcre2_match_8], [], [AC_MSG_ERROR(scalpel3 requires 'libpcre2'.)])
 AC_CHECK_LIB([pthread], [pthread_create], [], [AC_MSG_ERROR(scalpel3 requires 'libpthread'.)])
 AC_CHECK_LIB([dl], [dlclose], [], [AC_MSG_ERROR(scalpel3 requires 'libdl'.)])
@@ -152,6 +156,30 @@ AS_IF([test "x$have_faad" = xyes], [
 ])
 
 AC_CHECK_LIB([archive], [archive_read_open_memory], [], [AC_MSG_ERROR(scalpel3 requires 'libarchive'.)])
+
+# A stock playback decoder is not a substitute for the guarded private codec.
+AC_ARG_WITH([heic],
+  [AS_HELP_STRING([--with-heic=PREFIX|no], [private guarded HEIC codec prefix (default: no)])],
+  [with_heic="$withval"], [with_heic=no])
+AS_IF([test "x$with_heic" != xno], [
+  AS_IF([test "x$with_heic" = xyes || test ! -f "$with_heic/lib/libscalpel_heic.a"],
+    [AC_MSG_ERROR([--with-heic requires a private prefix created by src/heic_setup.py])])
+  AS_CASE([$with_heic], [*\ *|*\"*|*\\*],
+    [AC_MSG_ERROR([The HEIC prefix must not contain spaces, quotes or backslashes])])
+  CPPFLAGS="-I$with_heic/include $CPPFLAGS"
+  LIBS="$with_heic/lib/libscalpel_heic.a $LIBS"
+  AC_LANG_PUSH([C++])
+  AC_MSG_CHECKING([whether the private HEIC codec enforces its guard interface])
+  AC_RUN_IFELSE([AC_LANG_SOURCE([[
+#include "$srcdir/src/heic_codec_probe.c"
+  ]])], [heic_guard_ok=yes], [heic_guard_ok=no], [heic_guard_ok=no])
+  AC_MSG_RESULT([$heic_guard_ok])
+  AC_LANG_POP([C++])
+  AS_IF([test "x$heic_guard_ok" != xyes],
+    [AC_MSG_ERROR([The private HEIC codec guard probe failed; stock libde265/libheif is not accepted])])
+  AC_DEFINE([HAVE_SCALPEL_HEIC_DECODER], [1], [Use the private guarded HEIC decoder])
+])
+
 AC_CHECK_LIB([sqlite3], [sqlite3_deserialize], [], [AC_MSG_ERROR(scalpel3 requires 'libsqlite3'.)])
 AC_CHECK_LIB([bz2], [BZ2_bzDecompressInit], [], [AC_MSG_ERROR(scalpel3 requires 'libbz2'.)])
 AC_CHECK_LIB([lzma], [lzma_raw_decoder], [], [AC_MSG_ERROR(scalpel3 requires 'liblzma'.)])

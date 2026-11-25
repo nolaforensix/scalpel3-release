@@ -3021,9 +3021,12 @@ static inline void flv_reassembly(ThreadWork *work, CarveInfo **candidate,
         && flv_layout_structural_terminal_candidate(
             &layout, result, length)) {
       blockvector_set_data_length((*candidate)->b, layout.parsed_extent);
+      // Unsuccessful extension/publication helpers can still replace byte storage.
+      data = (const uint8_t *)blockvector_get_data_pointer((*candidate)->b);
+      length = blockvector_get_data_length((*candidate)->b);
       FlvLayout exact_layout;
       FlvParseResult exact_result = flv_parse_file(
-          data, layout.parsed_extent, &exact_layout);
+          data, length, &exact_layout);
 
       if (exact_result == FLV_PARSE_COMPLETE
           && flv_layout_has_media(&exact_layout)) {

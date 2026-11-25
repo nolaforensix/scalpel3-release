@@ -36,8 +36,8 @@ End of the active carve window (default is the last block of the image).
 .TP
 .BI -q " clustersize"
 Block / cluster size in bytes. Must be a multiple of 512 from 512 through
-4294966784. Default is 512. For use with scalpel3 or fragmentator, choose a
-block size no larger than their limit of 1073741824 bytes.
+1048576 bytes (1 MiB). Default is 512. This limit also applies to scalpel3
+and fragmentator.
 
 .TP
 .I img_filename

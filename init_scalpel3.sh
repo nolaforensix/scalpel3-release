@@ -637,6 +637,7 @@ if [ "$(uname)" == "Darwin" ]; then
 	sudo port -N install libelf || exit 1
 	sudo port -N install xmlto || exit 1
 	sudo port -N install libpng || exit 1
+	sudo port -N install tiff || exit 1
 	sudo port -N install pcre2 || exit 1
 	sudo port -N install pkgconfig || exit 1
 	sudo port -N install hdf5 || exit 1
@@ -678,6 +679,7 @@ if [ "$(uname)" == "Darwin" ]; then
 	brew install xmlto || exit 1
 	brew install yasm || exit 1
 	brew install libpng || exit 1
+	brew install libtiff || exit 1
 	brew install jpeg-turbo || exit 1
 	brew install pcre2 || exit 1
 	brew install pkg-config || exit 1
@@ -750,7 +752,7 @@ elif [ "$(uname)" == "Linux" ]; then
             autoconf automake libtool libtool-bin gettext nasm \
             libssl-dev zlib1g-dev libbz2-dev libzstd-dev liblzma-dev \
             libreadline-dev libsqlite3-dev libffi-dev libncurses-dev tk-dev \
-            xz-utils uuid-dev libpng-dev libjpeg-dev libpcre2-dev \
+            xz-utils uuid-dev libpng-dev libtiff-dev libjpeg-dev libpcre2-dev \
             libfuse3-dev fuse3 libhdf5-dev libmpg123-dev libfaad-dev libarchive-dev \
             libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libelf-dev \
             libiberty-dev libndctl-dev binutils-dev xmlto texinfo || exit 1
@@ -767,7 +769,7 @@ elif [ "$(uname)" == "Linux" ]; then
             autoconf automake libtool gettext gettext-devel nasm \
             openssl-devel zlib-devel bzip2-devel libzstd-devel xz-devel \
             readline-devel sqlite-devel libffi-devel ncurses-devel tk-devel \
-            libuuid-devel libpng-devel libjpeg-turbo-devel pcre2-devel \
+            libuuid-devel libpng-devel libtiff-devel libjpeg-turbo-devel pcre2-devel \
             fuse3 fuse3-devel hdf5-devel mpg123-devel faad2-devel libarchive-devel \
             SDL2-devel SDL2_image-devel SDL2_ttf-devel elfutils-libelf-devel \
             binutils-devel ndctl-devel pkgconf-pkg-config xmlto texinfo || exit 1
@@ -810,6 +812,7 @@ elif [ "$(uname)" == "Linux" ]; then
         sudo zypper -n install nasm || exit 1
         sudo zypper -n install libpng16-compat-devel || exit 1
         sudo zypper -n install libpng16-devel || exit 1
+        sudo zypper -n install libtiff-devel || exit 1
         sudo zypper -n install libpng16-tools || exit 1
         sudo zypper -n install texinfo || exit 1
         sudo zypper -n install zlib-devel || exit 1
@@ -856,6 +859,7 @@ elif [ "$(uname)" == "Linux" ]; then
         sudo pacman -Sqy gettext --noconfirm || exit 1
         sudo pacman -Sqy nasm --noconfirm || exit 1
         sudo pacman -Sqy libpng --noconfirm || exit 1
+        sudo pacman -Sqy libtiff --noconfirm || exit 1
         sudo pacman -Sqy texinfo --noconfirm || exit 1
         sudo pacman -Sqy zlib --noconfirm || exit 1
         sudo pacman -Sqy ndctl --noconfirm || exit 1
@@ -925,6 +929,12 @@ if ! CPPFLAGS="${ONNX_INCLUDE_FIRST}-I/usr/local/include $CPPFLAGS" \
     FAAD_LIB_FIRST="-L$FAAD_PREFIX/lib "
 fi
 
+# The ordinary playback decoder does not provide carving's resource and
+# interruption guarantees. Keep this guarded static build private.
+HEIC_ID=$(python3 "$CURDIR/src/heic_setup.py" --identity) || exit 1
+HEIC_PREFIX="$SCALPEL3_INSTALL_TMPDIR/heic-$HEIC_ID"
+python3 "$CURDIR/src/heic_setup.py" --prefix "$HEIC_PREFIX" || exit 1
+
 fix_platform_make &&
     autoreconf -fi && aclocal && automake --gnu --add-missing && autoconf &&
     cd "$CURDIR/src" &&
@@ -954,7 +964,7 @@ fix_platform_make &&
     CPPFLAGS="${FAAD_INCLUDE_FIRST}${ONNX_INCLUDE_FIRST}-I/usr/local/include $CPPFLAGS" \
     LDFLAGS="${FAAD_LIB_FIRST}${ONNX_LIB_FIRST}-L/usr/local/lib $LDFLAGS -Wl,-rpath,/usr/local/lib" \
     LIBS="$LIBS" \
-    ./configure --with-faad=yes "${SCALPEL3_ONNX_CONFIGURE_ARGS[@]}" &&
+    ./configure --with-faad=yes --with-heic="$HEIC_PREFIX" "${SCALPEL3_ONNX_CONFIGURE_ARGS[@]}" &&
     cd "$CURDIR" &&
     make clean &&
     make &&

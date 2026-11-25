@@ -1487,57 +1487,74 @@ char *string_toupper(char *s) {
 //
 // GGRIII: TODO: generalize this to allow query via IPC
 void memory_footprint(const char *s) {
+  double resident_mib = 0;
+  double virtual_mib = 0;
+  char detail[192] = "";
 #if defined(__APPLE__)
-  struct task_basic_info t_info;
-  mach_msg_type_number_t t_info_count = TASK_BASIC_INFO_COUNT;
+  mach_task_basic_info_data_t t_info;
+  mach_msg_type_number_t t_info_count = MACH_TASK_BASIC_INFO_COUNT;
 
-  if (KERN_SUCCESS != task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&t_info, &t_info_count)) {
-    lock_fprintf(stderr, "Failed to get memory footprint information.\n");
+  if (KERN_SUCCESS != task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                               (task_info_t)&t_info, &t_info_count)) {
+    lock_fprintf(stdout, "Scalpel memory footprint (%s): unavailable (task_info failed).\n", s);
+    return;
   }
-  else {
-    lock_fprintf(stdout, "Scalpel memory footprint (%s): %lu [resident] / %lu [virtual]\n", s, t_info.resident_size,
-                 t_info.virtual_size);
-  }
+  resident_mib = (double)t_info.resident_size / 1048576.0;
+  virtual_mib = (double)t_info.virtual_size / 1048576.0;
 #elif defined(__linux__)
   FILE *fp = fopen("/proc/self/status", "r");
   char line[256];
-  unsigned long vmsize = 0;
-  unsigned long vmrss = 0;
-  unsigned long rssanon = 0;
-  unsigned long rssfile = 0;
-  unsigned long rssshmem = 0;
+  uint64_t vmsize = 0, vmrss = 0, rssanon = 0, rssfile = 0, rssshmem = 0;
+  bool have_size = false, have_rss = false;
+  bool have_anon = false, have_file = false, have_shmem = false;
 
   if (! fp) {
-    lock_fprintf(stderr, "Failed to get memory footprint information from /proc/self/status.\n");
+    lock_fprintf(stdout, "Scalpel memory footprint (%s): unavailable (/proc/self/status).\n", s);
     return;
   }
 
   while (fgets(line, sizeof(line), fp)) {
-    unsigned long value = 0;
-    if (sscanf(line, "VmSize: %lu kB", &value) == 1) {
+    uint64_t value = 0;
+    if (sscanf(line, "VmSize: %" SCNu64 " kB", &value) == 1) {
       vmsize = value;
+      have_size = true;
     }
-    else if (sscanf(line, "VmRSS: %lu kB", &value) == 1) {
+    else if (sscanf(line, "VmRSS: %" SCNu64 " kB", &value) == 1) {
       vmrss = value;
+      have_rss = true;
     }
-    else if (sscanf(line, "RssAnon: %lu kB", &value) == 1) {
+    else if (sscanf(line, "RssAnon: %" SCNu64 " kB", &value) == 1) {
       rssanon = value;
+      have_anon = true;
     }
-    else if (sscanf(line, "RssFile: %lu kB", &value) == 1) {
+    else if (sscanf(line, "RssFile: %" SCNu64 " kB", &value) == 1) {
       rssfile = value;
+      have_file = true;
     }
-    else if (sscanf(line, "RssShmem: %lu kB", &value) == 1) {
+    else if (sscanf(line, "RssShmem: %" SCNu64 " kB", &value) == 1) {
       rssshmem = value;
+      have_shmem = true;
     }
   }
 
+  bool read_failed = ferror(fp) != 0;
   fclose(fp);
-
-  lock_fprintf(stdout,
-               "Scalpel memory footprint (%s): VmRSS=%lu kB, RssAnon=%lu kB, "
-               "RssFile=%lu kB, RssShmem=%lu kB, VmSize=%lu kB\n",
-               s, vmrss, rssanon, rssfile, rssshmem, vmsize);
+  if (read_failed || !have_size || !have_rss) {
+    lock_fprintf(stdout, "Scalpel memory footprint (%s): unavailable (incomplete /proc/self/status).\n", s);
+    return;
+  }
+  resident_mib = (double)vmrss / 1024.0;
+  virtual_mib = (double)vmsize / 1024.0;
+  if (have_anon && have_file && have_shmem) {
+    snprintf(detail, sizeof(detail), ", anonymous=%.2f MiB, file-backed=%.2f MiB, shared=%.2f MiB",
+             (double)rssanon / 1024.0, (double)rssfile / 1024.0, (double)rssshmem / 1024.0);
+  }
+#else
+  lock_fprintf(stdout, "Scalpel memory footprint (%s): unavailable on this platform.\n", s);
+  return;
 #endif
+  lock_fprintf(stdout, "Scalpel memory footprint (%s): resident=%.2f MiB, virtual=%.2f MiB%s\n",
+               s, resident_mib, virtual_mib, detail);
 }
 
 

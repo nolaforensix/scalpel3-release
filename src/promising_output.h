@@ -72,6 +72,7 @@ typedef struct PromisingRouteRequest {
   char raw_filename_hash[SHA256_DIGEST_LENGTH * 2 + 1];
   int32_t namespace_index;
   uint32_t verify_attempts;
+  bool old_scan_started;
   bool valid;
 } PromisingRouteRequest;
 
@@ -84,10 +85,16 @@ typedef struct PromisingRouteProof {
 
 static pthread_mutex_t promising_route_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t promising_route_seed_done = PTHREAD_COND_INITIALIZER;
+#define PROMISING_ROUTE_SEED_BYTES \
+  (PROMISING_ROUTE_BYTE_LIMIT >= 32768U + sizeof(PromisingPathHint) ? 32768U : 0U)
+#define PROMISING_ROUTE_HINT_BYTES \
+  (PROMISING_ROUTE_BYTE_LIMIT > PROMISING_ROUTE_SEED_BYTES \
+       ? PROMISING_ROUTE_BYTE_LIMIT - (PROMISING_ROUTE_SEED_BYTES ? PROMISING_ROUTE_SEED_BYTES : 1U) : 0U)
 #define PROMISING_ROUTE_STORAGE \
-  ((PROMISING_ROUTE_BYTE_LIMIT / sizeof(PromisingPathHint)) < PROMISING_ROUTE_ENTRIES \
-       ? (PROMISING_ROUTE_BYTE_LIMIT / sizeof(PromisingPathHint)) : PROMISING_ROUTE_ENTRIES)
+  ((PROMISING_ROUTE_HINT_BYTES / sizeof(PromisingPathHint)) < PROMISING_ROUTE_ENTRIES \
+       ? (PROMISING_ROUTE_HINT_BYTES / sizeof(PromisingPathHint)) : PROMISING_ROUTE_ENTRIES)
 static PromisingPathHint promising_route_hints[PROMISING_ROUTE_STORAGE > 0 ? PROMISING_ROUTE_STORAGE : 1];
+static unsigned char promising_route_seed_bits[PROMISING_ROUTE_SEED_BYTES > 0 ? PROMISING_ROUTE_SEED_BYTES : 1];
 static PromisingNamespace promising_route_spaces[PROMISING_ROUTE_NAMESPACES];
 static uint32_t promising_route_space_count;
 static uint32_t promising_route_replace;
@@ -117,9 +124,16 @@ static bool promising_route_verify(const PromisingNamespace *space, const Promis
 static bool promising_route_recheck(const PromisingNamespace *space, const PromisingPathHint *hint,
                                      const PromisingRouteProof *proof);
 static bool promising_route_parse_name(const char *name, PromisingIdentity *identity);
+static bool promising_route_seed_member(const PromisingIdentity *identity, const char *raw_hash, bool insert);
 static void promising_route_scan(uint32_t space_index, int directory, const char *relative,
                                   uint32_t depth, bool promising, uint32_t *remaining);
 static void promising_route_seed(uint32_t space_index);
+static bool promising_route_scan_old(PromisingRouteRequest *request, BlockVector *b,
+                                    int directory, const char *relative, uint32_t depth,
+                                    bool promising, uint32_t *remaining,
+                                    PromisingPathHint *hint, PromisingRouteProof *proof);
+static bool promising_route_find_old(PromisingRouteRequest *request, BlockVector *b,
+                                    char *path, char *stage, FilePublicationReservation *reservation);
 static bool promising_route_find(PromisingRouteRequest *request, BlockVector *b,
                                   char *path, char *stage, FilePublicationReservation *reservation);
 static bool promising_route_current_invocation(const PromisingNamespace *space);
@@ -176,6 +190,7 @@ static bool promising_route_same_namespace(const PromisingNamespace *a, const Pr
 // Sidecars carry no image identity: only this checkpoint's initial root may seed.
 static void promising_route_start(void) {
   memset(promising_route_hints, 0, sizeof(promising_route_hints));
+  memset(promising_route_seed_bits, 0, sizeof(promising_route_seed_bits));
   memset(promising_route_spaces, 0, sizeof(promising_route_spaces));
   promising_route_space_count = promising_route_replace = 0;
   promising_route_serial = 1;
@@ -193,7 +208,7 @@ static void promising_route_start(void) {
 }
 
 static uint32_t promising_route_capacity(void) {
-  const size_t bytes = PROMISING_ROUTE_BYTE_LIMIT / sizeof(PromisingPathHint);
+  const size_t bytes = PROMISING_ROUTE_HINT_BYTES / sizeof(PromisingPathHint);
   return bytes < PROMISING_ROUTE_ENTRIES ? (uint32_t)bytes : PROMISING_ROUTE_ENTRIES;
 }
 
@@ -580,6 +595,42 @@ static bool promising_route_parse_name(const char *name, PromisingIdentity *iden
   return true;
 }
 
+// The immutable restore-seed screen remembers names, not proof or path ownership.
+// Include names even when the hint cache is full. New publications do not fill
+// this screen: current-invocation reuse already has hint/canonical lookup.
+// Unseen names (including beyond the seed budget) use ordinary publication.
+static bool promising_route_seed_member(const PromisingIdentity *identity, const char *raw_hash, bool insert) {
+  if (! PROMISING_ROUTE_SEED_BYTES) {
+    return false;
+  }
+  unsigned char key[2 * sizeof(uuid_t) + 1 + sizeof(identity->type) + SHA256_DIGEST_LENGTH * 2] = {0};
+  memcpy(key, identity->primary, sizeof(uuid_t));
+  memcpy(key + sizeof(uuid_t), identity->clone, sizeof(uuid_t));
+  key[2 * sizeof(uuid_t)] = identity->chopped ? 1 : 0;
+  memcpy(key + 2 * sizeof(uuid_t) + 1, identity->type, strlen(identity->type));
+  memcpy(key + 2 * sizeof(uuid_t) + 1 + sizeof(identity->type), raw_hash, SHA256_DIGEST_LENGTH * 2);
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  if (! SHA256(key, sizeof(key), hash)) {
+    if (insert) {
+      memset(promising_route_seed_bits, 0xff, sizeof(promising_route_seed_bits));
+    }
+    return true;
+  }
+  for (uint32_t i = 0; i < 4; i++) {
+    uint32_t bit = ((uint32_t)hash[4 * i] << 24) | ((uint32_t)hash[4 * i + 1] << 16)
+        | ((uint32_t)hash[4 * i + 2] << 8) | hash[4 * i + 3];
+    bit %= sizeof(promising_route_seed_bits) * 8;
+    const unsigned char mask = (unsigned char)(1U << (bit % 8));
+    if (insert) {
+      promising_route_seed_bits[bit / 8] |= mask;
+    }
+    else if (! (promising_route_seed_bits[bit / 8] & mask)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Each namespace is scanned at most once. Only bounded filename hints are kept;
 // no payloads are hashed until a matching candidate actually asks to publish.
 static void promising_route_scan(uint32_t space_index, int directory, const char *relative,
@@ -619,6 +670,7 @@ static void promising_route_scan(uint32_t space_index, int directory, const char
         continue;
       }
       MUTEX_ERROR_CHECK(pthread_mutex_lock(&promising_route_mutex), __LINE__, __FILE__);
+      promising_route_seed_member(&hint.identity, item->d_name + 85, true);
       uint32_t free_slot = promising_route_capacity();
       bool existing = false;
       for (uint32_t i = 0; i < promising_route_capacity(); i++) {
@@ -648,6 +700,111 @@ static void promising_route_seed(uint32_t space_index) {
     uint32_t remaining = PROMISING_ROUTE_SCAN_LIMIT;
     promising_route_scan(space_index, fd, "", 0, false, &remaining);
   }
+}
+
+// Cache eviction must not make an old completed pair undiscoverable. Visit at
+// most the ordinary scan budget, sharing the request's payload-proof budget.
+// The raw name hash is only a filter; bytes and every physical slot still prove
+// equivalence. No pending stage or filename alone authorizes reuse.
+static bool promising_route_scan_old(PromisingRouteRequest *request, BlockVector *b,
+                                    int directory, const char *relative, uint32_t depth,
+                                    bool promising, uint32_t *remaining,
+                                    PromisingPathHint *hint, PromisingRouteProof *proof) {
+  DIR *dir = fdopendir(directory);
+  if (! dir) {
+    close(directory);
+    return false;
+  }
+  bool found = false;
+  struct dirent *item;
+  while (*remaining && request->verify_attempts < PROMISING_ROUTE_VERIFY_LIMIT
+         && (item = readdir(dir))) {
+    (*remaining)--;
+    if (! strcmp(item->d_name, ".") || ! strcmp(item->d_name, "..")) {
+      continue;
+    }
+    PromisingIdentity name_identity;
+    const bool name_matches = promising && promising_route_parse_name(item->d_name, &name_identity)
+        && promising_route_same_name(&name_identity, &request->identity)
+        && ! memcmp(item->d_name + 85, request->raw_filename_hash, SHA256_DIGEST_LENGTH * 2);
+#ifdef DT_REG
+    // Unknown d_type must still be statted: it may be a directory to traverse.
+    if (item->d_type == DT_REG && ! name_matches) {
+      continue;
+    }
+#endif
+    char child[PATH_MAX];
+    if (snprintf(child, sizeof(child), "%s%s%s", relative, relative[0] ? "/" : "",
+                 item->d_name) >= (int)sizeof(child)) {
+      continue;
+    }
+    struct stat st;
+    if (fstatat(dirfd(dir), item->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      continue;
+    }
+    if (S_ISDIR(st.st_mode) && depth < 3
+        && (depth == 0 || promising || ! strcmp(item->d_name, "PROMISING"))) {
+      int fd = openat(dirfd(dir), item->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (fd >= 0) {
+        found = promising_route_scan_old(request, b, fd, child, depth + 1,
+                    promising || ! strcmp(item->d_name, "PROMISING"), remaining, hint, proof);
+      }
+    }
+    else if (promising && S_ISREG(st.st_mode)) {
+      memset(hint, 0, sizeof(*hint));
+      if (! name_matches || snprintf(hint->path, sizeof(hint->path), "%s/%s", request->space.root,
+                       child) >= (int)sizeof(hint->path)) {
+        continue;
+      }
+      request->verify_attempts++;
+      PROMISING_ROUTE_HOOK("old-proof", hint->path);
+      found = promising_route_verify(&request->space, hint, b, &request->identity, proof)
+          && proof->complete && proof->metadata;
+    }
+    if (found) {
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+
+// Called and returned with the routing lock held. Old sidecars are usable only
+// in the initial restored namespace, never in an unrelated image/root or fresh
+// run. A canonical retry cannot restart this scan or reset either work budget.
+static bool promising_route_find_old(PromisingRouteRequest *request, BlockVector *b,
+                                    char *path, char *stage, FilePublicationReservation *reservation) {
+  if (request->old_scan_started || request->verify_attempts >= PROMISING_ROUTE_VERIFY_LIMIT
+      || ! promising_route_restored_valid || ! request->raw_filename_hash[0]
+      || ! promising_route_same_namespace(&request->space, &promising_route_initial_space)
+      || ! promising_route_seed_member(&request->identity, request->raw_filename_hash, false)) {
+    return false;
+  }
+  request->old_scan_started = true;
+  PromisingPathHint hint = {0};
+  PromisingRouteProof proof;
+  PromisingNamespace current;
+  uint32_t remaining = PROMISING_ROUTE_SCAN_LIMIT;
+  MUTEX_ERROR_CHECK(pthread_mutex_unlock(&promising_route_mutex), __LINE__, __FILE__);
+  int fd = open(request->space.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  bool verified = fd >= 0 && promising_route_scan_old(request, b, fd, "", 0, false,
+                                                    &remaining, &hint, &proof);
+  if (verified) {
+    PROMISING_ROUTE_HOOK("old-verified", hint.path);
+  }
+  bool current_space = verified && promising_route_namespace(&current)
+      && promising_route_same_namespace(&request->space, &current);
+  MUTEX_ERROR_CHECK(pthread_mutex_lock(&promising_route_mutex), __LINE__, __FILE__);
+  if (current_space) {
+    *reservation = filemirror_reserve_output(hint.path, PROMISING, stage);
+    if (*reservation == FILE_PUBLICATION_RESERVED
+        || (*reservation == FILE_PUBLICATION_COMMITTED
+            && promising_route_recheck(&request->space, &hint, &proof))) {
+      strcpy(path, hint.path);
+      return true;
+    }
+  }
+  return false;
 }
 
 // Returns with the routing lock held, including on miss. The caller performs
@@ -694,6 +851,13 @@ static bool promising_route_find(PromisingRouteRequest *request, BlockVector *b,
   // Advisory first pass only: known identities and matching raw filename hashes.
   // Other restored hints remain eligible in the second pass with the SAME cap.
   for (uint32_t visit = 0; visit < 2 * capacity && attempts < PROMISING_ROUTE_VERIFY_LIMIT; visit++) {
+    // Seed-observed exact names outrank generic same-UUID guesses after eviction.
+    if (visit == capacity) {
+      if (promising_route_find_old(request, b, path, stage, reservation)) {
+        return true;
+      }
+      attempts = request->verify_attempts;
+    }
     const uint32_t i = visit < capacity ? visit : visit - capacity;
     PromisingPathHint *entry = &promising_route_hints[i];
     if (! entry->valid || entry->namespace_index != (uint32_t)request->namespace_index
@@ -751,7 +915,7 @@ static bool promising_route_find(PromisingRouteRequest *request, BlockVector *b,
       // Retry only this owned association, with the same global verification cap.
     }
   }
-  return false;
+  return promising_route_find_old(request, b, path, stage, reservation);
 }
 
 // Old invocation sidecars do not attest image identity. This cache-independent

@@ -69,7 +69,6 @@
 
 // static configuration
 #define MAX_LINE_LENGTH 2048
-#define MAX_FRAGMENTATOR_BLOCK_SIZE INT64_C(1073741824)
 
 #define FRAGMENTATOR_BANNER_STRING                                                                                                 \
   "fragmentator v%s -- "                                                                                                           \
@@ -401,6 +400,13 @@ static void process_command_line_args(int argc, char *argv[]) {
       break;
 
     case 'o':
+      if (strlen(optarg) >= sizeof(cmd_OUTPUTFILE)) {
+        fprintf(stderr,
+                "Fatal error for -o option: Output pathname is too long (maximum %zu characters).\n",
+                sizeof(cmd_OUTPUTFILE) - 1);
+        fprintf(stderr, "%s", BLACK);
+        exit(-1);
+      }
       if (strlen(optarg) > 4 && ! strncasecmp(optarg + strlen(optarg) - 4, ".frg", 4)) {
         fprintf(stderr, "Fatal error for -o option: fragmentator will not generate image files that end in \".frg\",\n"
                         "as that's almost certainly not what you want.\n");
@@ -413,11 +419,11 @@ static void process_command_line_args(int argc, char *argv[]) {
 
     case 'q':
       // blocksize override
-      if (! parse_bounded_int64(optarg, 512, MAX_FRAGMENTATOR_BLOCK_SIZE, &parsed) || parsed % 512) {
+      if (! parse_bounded_int64(optarg, 512, SCALPEL_MAX_BLOCK_SIZE, &parsed) || parsed % 512) {
         fprintf(stderr,
-                "Fatal error for -q option: Argument must be an integer from 512 through %" PRId64
+                "Fatal error for -q option: Argument must be an integer from 512 through %" PRIu32
                 " and divisible by 512.\n",
-                MAX_FRAGMENTATOR_BLOCK_SIZE);
+                SCALPEL_MAX_BLOCK_SIZE);
         fprintf(stderr, "%s", BLACK);
         // fatal
         exit(-1);
@@ -1135,13 +1141,13 @@ static void parse_input(char *pathname) {
         // fatal
         exit(-1);
       }
-      else if (! parse_bounded_int64(parsed.argument, 512, MAX_FRAGMENTATOR_BLOCK_SIZE, &parsed_number)
+      else if (! parse_bounded_int64(parsed.argument, 512, SCALPEL_MAX_BLOCK_SIZE, &parsed_number)
                || parsed_number % 512) {
         fprintf(stderr, "%s", RED);
         fprintf(stderr,
-                "\nFatal error: Argument \"%s\" on line %" PRId64 " must be an integer from 512 through %" PRId64
+                "\nFatal error: Argument \"%s\" on line %" PRId64 " must be an integer from 512 through %" PRIu32
                 " and divisible by 512.\n",
-                parsed.argument, LINENUMBER, MAX_FRAGMENTATOR_BLOCK_SIZE);
+                parsed.argument, LINENUMBER, SCALPEL_MAX_BLOCK_SIZE);
         fprintf(stderr, "%s", BLACK);
         // fatal
         exit(-1);

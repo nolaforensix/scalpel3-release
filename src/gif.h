@@ -208,6 +208,86 @@ typedef struct GIFSnapPending {
 // XXH3 hash. Live replay logic uses that to skip completed frames and to fast-replay trusted
 // rows inside the current frame up to checkpoint_curpos before detector-heavy validation resumes.
 
+// Bind a decoded lookahead to its physical prefix and bounded witness.
+typedef struct GIFPhaseRunProof {
+  bool valid;
+  uint32_t blocksize;
+  uint32_t tested_blocks;
+  uint32_t proven_blocks;
+  uint64_t prefix_length;
+  uint64_t prefix_hash;
+  uint64_t prefix_mapping_hash;
+  uint64_t witness_length;
+  uint64_t witness_hash;
+  int64_t actual_blocks[GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS];
+} GIFPhaseRunProof;
+
+typedef struct GIFReassemblyScore {
+  uint32_t completed_frames;
+  uint64_t checkpoint_curpos;
+  uint64_t last_good_row_pos;
+  uint64_t last_normal_pos;
+} GIFReassemblyScore;
+
+typedef struct GIFValidationSummary {
+  bool validates;
+  bool promising;
+  uint64_t validates_to;
+  GIFReassemblyScore score;
+  GIFPhaseRunProof run_proof;
+} GIFValidationSummary;
+
+// Search bookkeeping only: no acceptance or recovery policy is encoded here.
+// Raw checkpoint layout changes; restore only with this exact layout/build.
+typedef struct GIFSearchProgress {
+  bool bound;
+  bool active;
+  bool selected;
+  bool owns_return;
+  bool selection_complete;
+  bool run_probe_done;
+  bool confirmed_run;
+  bool final_probe_done;
+  bool include_local_forward;
+  bool strict_phase_proof;
+  bool backfill_mode;
+  bool deep_return_mode;
+  bool classified_anchor_pass;
+  uint64_t source_length;
+  uint64_t prefix_hash;
+  uint64_t mapping_hash;
+  uint64_t apparent_count;
+  uint64_t blocksize;
+  int64_t scan_start;
+  int64_t scan_count;
+  int64_t previous;
+  int64_t next_index;
+  uint32_t pass;
+  uint32_t backfill;
+  uint32_t probes;
+  int64_t best_choice;
+  int64_t best_actual;
+  int64_t best_reserved;
+  int32_t best_confidence;
+  uint32_t best_chain_blocks;
+  uint32_t best_return_blocks;
+  int64_t best_return_start;
+  bool best_local_chain_proven;
+  bool best_local_chain_progress;
+  bool best_overlaps_return_window;
+  bool shallow_done;
+  int64_t shallow_actual;
+  bool shallow_validates;
+  bool shallow_promising;
+  uint64_t shallow_validates_to;
+  GIFReassemblyScore shallow_score;
+  GIFValidationSummary best_probe_summary;
+  bool bridge_complete;
+  uint64_t bridge_next_index;
+  uint32_t bridge_chain;
+  uint32_t bridge_probes;
+} GIFSearchProgress;
+
 typedef struct GIFCarveState {
   bool valid;                       // state has been populated
   uint64_t prefix_hash;            // XXH3 of data[0..checkpoint_curpos)
@@ -306,7 +386,22 @@ typedef struct GIFCarveState {
   uint64_t reassembly_scan_cursor_length;
   bool reassembly_seed_scan_started;
   bool reassembly_preserved_frontier;
+  GIFPhaseRunProof phase_run_proof;
+  GIFSearchProgress phase_progress;
+  GIFSearchProgress completion_progress;
 } GIFCarveState;
+
+static inline bool gif_search_normalize(CarveInfo *candidate,
+                                        GIFCarveState *state,
+                                        GIFSearchProgress *progress);
+static inline void gif_search_begin(CarveInfo *candidate,
+                                    GIFSearchProgress *progress);
+static inline void gif_search_retire_return(GIFCarveState *state);
+static inline void gif_search_set_return(CarveInfo *candidate,
+                                         GIFCarveState *state,
+                                         int64_t start, bool deferred,
+                                         uint32_t chain, uint32_t returning,
+                                         const GIFValidationSummary *summary);
 
 static inline void gif_validate_core(char *data, uint64_t length,
                                      bool *validates,
@@ -400,6 +495,18 @@ static inline uint32_t gif_reassembly_proven_chain_blocks(
     const GIFCarveState *state);
 static inline uint32_t gif_reassembly_proven_return_blocks(
     const GIFCarveState *state);
+// Replacing or consuming a published route also retires its old selection.
+// An unfinished search which has not published a route remains resumable.
+static inline void gif_search_retire_return(GIFCarveState *state) {
+  GIFSearchProgress *progress = &state->phase_progress;
+  if (progress->owns_return) {
+    progress->active = false;
+    progress->selected = false;
+    progress->selection_complete = false;
+  }
+  progress->owns_return = false;
+}
+
 static inline void gif_reassembly_set_return_proof(
     GIFCarveState *state, uint32_t chain_blocks, uint32_t return_blocks);
 static inline bool gif_reassembly_subblock_phase_from_data(
@@ -421,6 +528,9 @@ static inline int64_t gif_reassembly_phase_choice(
     CarveInfo *candidate, uint64_t slot, int64_t scan_start,
     int64_t scan_count, int64_t previous_apparentblocknumber,
     GIFCarveState *state, int64_t *resume_after_out);
+// Internal selection result: retry the live trial without rejecting a block.
+#define GIF_PHASE_REFINEMENT_RETRY INT64_C(-2)
+
 static inline int64_t gif_reassembly_phase_probe_choice(
     CarveInfo *candidate, uint64_t slot, int64_t scan_start,
     int64_t scan_count, int64_t previous_apparentblocknumber,
@@ -433,6 +543,14 @@ static inline int64_t gif_reassembly_completion_probe_choice(
 static inline uint32_t gif_reassembly_probe_adjacent_completion(
     CarveInfo *candidate, const GIFCarveState *base_state,
     int64_t first_apparentblocknumber);
+
+static inline bool gif_phase_run_matches(CarveInfo *candidate,
+                                         const GIFPhaseRunProof *proof);
+static inline bool gif_phase_run_matches_length(CarveInfo *candidate,
+                                                const GIFPhaseRunProof *proof,
+                                                uint64_t length);
+static inline uint64_t gif_phase_run_retained_length(
+    CarveInfo *candidate, const GIFPhaseRunProof *proof);
 
 static inline bool gif_reassembly_normalize_candidate(int id,
     CarveInfo *candidate, uuid_string_t uuidp, uuid_string_t uuidc,
@@ -451,6 +569,7 @@ static inline bool gif_reassembly_normalize_candidate(int id,
   uint64_t resumed_plateau_allowance = 0;
   uint32_t resumed_plateau_blocks = 0;
   bool preserve_resumed_plateau = false;
+  bool preserve_proven_run = false;
   GIFCarveState cold_state = {0};
   GIFCarveState resumed_state = {0};
 
@@ -472,6 +591,14 @@ static inline bool gif_reassembly_normalize_candidate(int id,
       memcpy(&resumed_state, saved, sizeof(resumed_state));
       gif_free_carve_state(&saved);
     }
+
+    preserve_proven_run = gif_phase_run_matches(candidate,
+                                               &resumed_state.phase_run_proof);
+    if (resumed_state.phase_run_proof.valid && !preserve_proven_run) {
+      resumed_state.phase_run_proof.valid = false;
+      resumed_state.reassembly_return_chain_blocks = 0;
+    }
+    preserve_resumed_plateau = preserve_proven_run;
 
     resumed_plateau_blocks = resumed_state.reassembly_trusted_plateau_blocks;
     if (resumed_state.reassembly_checkpoint_plateau_blocks
@@ -582,7 +709,8 @@ static inline bool gif_reassembly_normalize_candidate(int id,
       && !validates
       && cold_promising
       && keep_len < cur_len
-      && keep_len + resumed_plateau_allowance >= cur_len - 1) {
+      && (preserve_proven_run
+          || keep_len + resumed_plateau_allowance >= cur_len - 1)) {
     keep_len = cur_len;
   }
   if (keep_len > cur_len) {
@@ -603,20 +731,6 @@ static inline bool gif_reassembly_normalize_candidate(int id,
 
   return true;
 }
-
-typedef struct GIFReassemblyScore {
-  uint32_t completed_frames;
-  uint64_t checkpoint_curpos;
-  uint64_t last_good_row_pos;
-  uint64_t last_normal_pos;
-} GIFReassemblyScore;
-
-typedef struct GIFValidationSummary {
-  bool validates;
-  bool promising;
-  uint64_t validates_to;
-  GIFReassemblyScore score;
-} GIFValidationSummary;
 
 typedef struct GIFReassemblyFollowCache {
   GIFValidationSummary summary;
@@ -1033,6 +1147,9 @@ static inline void gif_reassembly_copy_runtime_fields(
       src->reassembly_completion_probe_exhausted;
   dst->reassembly_completion_probe_exhausted_length =
       src->reassembly_completion_probe_exhausted_length;
+  dst->phase_run_proof = src->phase_run_proof;
+  dst->phase_progress = src->phase_progress;
+  dst->completion_progress = src->completion_progress;
   dst->reassembly_prestart_exhausted = src->reassembly_prestart_exhausted;
   dst->reassembly_trusted_plateau_blocks =
       src->reassembly_trusted_plateau_blocks;
@@ -1085,6 +1202,7 @@ static inline void gif_reassembly_set_return_proof(
   if (!state) {
     return;
   }
+  gif_search_retire_return(state);
 
   if (chain_blocks > GIF_REASSEMBLY_RETURN_PROOF_MASK) {
     chain_blocks = GIF_REASSEMBLY_RETURN_PROOF_MASK;
@@ -1105,6 +1223,8 @@ static inline void gif_reassembly_set_return_start(
     return;
   }
 
+  state->phase_run_proof.valid = false;
+  gif_search_retire_return(state);
   if (!gif_reassembly_current_apparent_block_valid(apparentblocknumber)) {
     state->reassembly_return_pending = false;
     state->reassembly_return_deferred = false;
@@ -1137,6 +1257,7 @@ static inline void gif_reassembly_clear_return_start(GIFCarveState *state) {
   }
 
   state->reassembly_return_pending = false;
+  gif_search_retire_return(state);
   state->reassembly_return_deferred = false;
   state->reassembly_return_chain_blocks = 0;
   state->reassembly_return_start = -1;
@@ -1505,7 +1626,7 @@ static inline bool gif_reassembly_debug_candidate(CarveInfo *candidate) {
 
 static inline void gif_reassembly_validate_local_impl(
     CarveInfo *candidate, GIFCarveState *state,
-    GIFValidationSummary *summary) {
+    GIFValidationSummary *summary, bool publish_snapshot) {
   GIFCarveState preserved = {0};
   char *data = blockvector_get_data_pointer(candidate->b);
   uint64_t data_length = blockvector_get_data_length(candidate->b);
@@ -1524,6 +1645,11 @@ static inline void gif_reassembly_validate_local_impl(
     gif_reassembly_copy_runtime_fields(state, &preserved);
   }
   gif_reassembly_capture_score_from_state(state, &summary->score);
+
+  // Fixed-model lookahead owns its scratch snapshots until adoption.
+  if (!publish_snapshot) {
+    return;
+  }
 
   // Persist decoder snapshots independently of a trial's validation result.
   // Only snapshot fields are merged:
@@ -1601,13 +1727,13 @@ static inline void gif_reassembly_validate_local_impl(
 static inline void gif_reassembly_validate_local(
     CarveInfo *candidate, GIFCarveState *state,
     GIFValidationSummary *summary) {
-  gif_reassembly_validate_local_impl(candidate, state, summary);
+  gif_reassembly_validate_local_impl(candidate, state, summary, true);
 }
 
 static inline void gif_reassembly_validate_local_probe(
     CarveInfo *candidate, GIFCarveState *state,
     GIFValidationSummary *summary) {
-  gif_reassembly_validate_local_impl(candidate, state, summary);
+  gif_reassembly_validate_local_impl(candidate, state, summary, true);
 }
 
 static inline uint32_t gif_reassembly_probe_adjacent_completion(
@@ -2905,15 +3031,14 @@ static inline int64_t gif_reassembly_actual_run_rescue_choice(
   return candidate_apparent;
 }
 
-static inline bool gif_reassembly_finalize_phase_hint(
-    uint64_t offset, uint8_t max_subblock_len, uint32_t headers_seen,
+static inline bool gif_reassembly_phase_hint_span(
+    uint64_t offset, uint8_t max_subblock_len,
     uint32_t *offset_out, uint8_t *threshold_out) {
   uint64_t required_span;
 
   if (!offset_out || !threshold_out
       || scalpel_state.blocksize == 0
       || offset >= scalpel_state.blocksize
-      || headers_seen < 2
       || max_subblock_len < GIF_REASSEMBLY_PHASE_MIN_MAX_SUBBLOCK) {
     return false;
   }
@@ -2926,8 +3051,10 @@ static inline bool gif_reassembly_finalize_phase_hint(
     return false;
   }
 
-  required_span =
-      (uint64_t)(*threshold_out + 1) * GIF_REASSEMBLY_PHASE_MIN_HEADERS;
+  // A search hint needs the probe's header positions, not eight complete
+  // payloads. The hint never substitutes for decoder validation.
+  required_span = (uint64_t)(max_subblock_len + 1)
+                      * (GIF_REASSEMBLY_PHASE_PROBE_MIN_HEADERS - 1) + 1;
   if (offset > (uint64_t)scalpel_state.blocksize
       || required_span > (uint64_t)scalpel_state.blocksize - offset) {
     return false;
@@ -2935,6 +3062,13 @@ static inline bool gif_reassembly_finalize_phase_hint(
 
   *offset_out = (uint32_t)offset;
   return true;
+}
+
+static inline bool gif_reassembly_finalize_phase_hint(
+    uint64_t offset, uint8_t max_subblock_len, uint32_t headers_seen,
+    uint32_t *offset_out, uint8_t *threshold_out) {
+  return headers_seen >= 2 && gif_reassembly_phase_hint_span(
+      offset, max_subblock_len, offset_out, threshold_out);
 }
 
 static inline bool gif_reassembly_scan_subblocks_for_phase(
@@ -3052,11 +3186,20 @@ static inline bool gif_reassembly_subblock_phase_from_data(
             pos + 1U - length, image_max_subblock_len,
             image_headers_seen, offset_out, threshold_out);
       }
-      pos++;
+      uint8_t minimum_code_size = data[pos++];
       if (gif_reassembly_scan_subblocks_for_phase(
               data, length, &pos, &image_max_subblock_len,
               &image_headers_seen, offset_out, threshold_out)) {
         return true;
+      }
+      // The first image sub-block's length can locate the next header even
+      // when the current fragment ends before that first sub-block finishes.
+      if (minimum_code_size >= 2 && minimum_code_size <= 8
+          && image_headers_seen == 1 && pos < length && data[pos] != 0
+          && (uint64_t)data[pos] + 1 >= length - pos) {
+        return gif_reassembly_phase_hint_span(
+            (uint64_t)data[pos] + 1 - (length - pos),
+            image_max_subblock_len, offset_out, threshold_out);
       }
       continue;
     }
@@ -3470,10 +3613,8 @@ static inline int64_t gif_reassembly_phase_choice(
     }
   }
 
-  state->reassembly_phase_scan_exhausted = true;
-  state->reassembly_phase_scan_exhausted_length =
-      blockvector_get_data_length(candidate->b);
-  gif_reassembly_store_state(candidate, state);
+  // This single-block filter is narrower than the following decoder probe.
+  // No match here must not mark that broader search as exhausted.
   return -1;
 }
 
@@ -3517,12 +3658,12 @@ static inline int64_t gif_reassembly_actual_backscan_choice(
        actualblocknumber >= floor_actual; --actualblocknumber) {
     int64_t apparentblocknumber;
 
-    state->reassembly_actual_backscan_next = actualblocknumber - 1;
-
     if (gif_reassembly_checkpoint_requested()) {
       gif_reassembly_store_state(candidate, state);
       return -1;
     }
+
+    state->reassembly_actual_backscan_next = actualblocknumber - 1;
 
     if (!gif_reassembly_actual_block_starts_giflike_run(candidate,
                                                         actualblocknumber)) {
@@ -3782,6 +3923,35 @@ static inline bool gif_reassembly_probe_followon(
   return ok;
 }
 
+typedef enum {
+  GIF_RETURN_UNPROVEN,
+  GIF_RETURN_PROVEN,
+  GIF_RETURN_REGRESSED,
+  GIF_RETURN_UNAVAILABLE,
+  GIF_RETURN_RESOURCE_REFUSED,
+  GIF_RETURN_CANCELLED
+} GIFReturnRefinementStatus;
+
+static inline bool gif_phase_run_capture(CarveInfo *candidate, uint64_t oldlength,
+                                         uint32_t appended, uint32_t proven,
+                                         GIFPhaseRunProof *proof);
+static inline bool gif_reassembly_has_actual_block(BlockVector *b,
+    int64_t actual);
+static inline GIFReturnRefinementStatus gif_reassembly_confirm_return_prefix(
+    CarveInfo *candidate, uint64_t oldlength, const GIFCarveState *base_state,
+    const GIFValidationSummary *chain_summary, uint32_t chain_blocks,
+    uint32_t return_blocks, GIFCarveState *cold, GIFValidationSummary *summary_out,
+    uint32_t *proven_return_out);
+static inline bool gif_reassembly_probe_nonlocal_return_internal(
+    int id, CarveInfo *candidate, uint64_t oldlength,
+    const GIFCarveState *base_state, int64_t actualblocknumber,
+    int64_t previous_apparentblocknumber, int64_t return_scan_window,
+    bool matching_gap_only, bool allow_return_regression,
+    uint32_t return_confirm_blocks,
+    GIFValidationSummary *summary_out, uint32_t *chain_blocks_out,
+    uint32_t *return_blocks_out, int64_t *return_start_out,
+    uint32_t fixed_chain_blocks, int64_t fixed_return_start,
+    GIFReturnRefinementStatus *refinement_out);
 static inline bool gif_reassembly_probe_nonlocal_return(
     int id, CarveInfo *candidate, uint64_t oldlength,
     const GIFCarveState *base_state, int64_t actualblocknumber,
@@ -3789,7 +3959,134 @@ static inline bool gif_reassembly_probe_nonlocal_return(
     bool matching_gap_only, bool allow_return_regression,
     uint32_t return_confirm_blocks,
     GIFValidationSummary *summary_out, uint32_t *chain_blocks_out,
-    uint32_t *return_blocks_out, int64_t *return_start_out) {
+    uint32_t *return_blocks_out, int64_t *return_start_out);
+static inline GIFReturnRefinementStatus gif_reassembly_refine_return(
+    CarveInfo *candidate, uint64_t oldlength, const GIFCarveState *base_state,
+    int64_t first_apparent, uint32_t chain_blocks, int64_t return_start,
+    GIFValidationSummary *summary_out, uint32_t *proven_return_out);
+static inline bool gif_reassembly_append_slot(CarveInfo *candidate,
+                                               uint64_t slot);
+static inline GIFReturnRefinementStatus gif_reassembly_probe_local_bridge(
+    CarveInfo *candidate, GIFCarveState *state, int64_t previous,
+    uint32_t phase_offset, uint8_t phase_threshold,
+    GIFValidationSummary *summary, uint32_t *chain_out,
+    uint32_t *return_blocks_out, int64_t *return_start_out);
+
+static inline bool gif_reassembly_has_actual_block(BlockVector *b,
+    int64_t actual) {
+  uint64_t count = blockvector_get_num_blocks(b);
+  for (uint64_t i = 0; i < count; i++) {
+    if (blockvector_get_actual_blocknumber(b, i) == actual) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline GIFReturnRefinementStatus gif_reassembly_confirm_return_prefix(
+    CarveInfo *candidate, uint64_t oldlength, const GIFCarveState *base_state,
+    const GIFValidationSummary *chain_summary, uint32_t chain_blocks,
+    uint32_t return_blocks, GIFCarveState *cold, GIFValidationSummary *summary_out,
+    uint32_t *proven_return_out) {
+  GIFReturnRefinementStatus status = GIF_RETURN_UNPROVEN;
+  GIFReassemblyScore base_score = {0};
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t evidence;
+  uint64_t proven;
+
+  memset(summary_out, 0, sizeof(*summary_out));
+  *proven_return_out = 0;
+  if (gif_reassembly_checkpoint_requested()) {
+    return GIF_RETURN_CANCELLED;
+  }
+  if (!cold) {
+    return GIF_RETURN_RESOURCE_REFUSED;
+  }
+  if (!candidate || !candidate->b || !base_state || !chain_summary || bs == 0
+      || oldlength % bs || chain_blocks == 0 || return_blocks == 0
+      || chain_blocks > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS
+      || return_blocks > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS - chain_blocks
+      || blockvector_get_data_length(candidate->b) < oldlength
+      || blockvector_get_data_length(candidate->b) - oldlength
+             != (uint64_t)(chain_blocks + return_blocks) * bs) {
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  for (uint64_t i = 0; i < oldlength / bs + chain_blocks + return_blocks; i++) {
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    if (actual < 0 || !scalpel_state.filemirror
+        || (uint64_t)actual >= CEILDIV(filemirror_filesize(scalpel_state.filemirror), bs)
+        || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual) < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      return GIF_RETURN_UNAVAILABLE;
+    }
+    for (uint64_t j = 0; i >= oldlength / bs && j < i; j++) {
+      if (blockvector_get_actual_blocknumber(candidate->b, j) == actual) {
+        return GIF_RETURN_UNAVAILABLE;
+      }
+    }
+    if (gif_reassembly_checkpoint_requested()) {
+      return GIF_RETURN_CANCELLED;
+    }
+  }
+  // Borrow caller-owned heap scratch. Confirmation must not introduce a
+  // recoverable allocation failure that callers could mistake for rejection.
+  memset(cold, 0, sizeof(*cold));
+  gif_reassembly_validate_local_impl(candidate, cold, summary_out, false);
+  gif_reassembly_capture_score_from_state(base_state, &base_score);
+  if (gif_reassembly_checkpoint_requested()) {
+    status = GIF_RETURN_CANCELLED;
+    goto done;
+  }
+  if (gif_reassembly_compare_probe_summary(summary_out, chain_summary) < 0
+      || !gif_reassembly_score_not_regressed(&summary_out->score, &base_score)) {
+    status = GIF_RETURN_REGRESSED;
+    goto done;
+  }
+  evidence = gif_reassembly_score_covered_length(&summary_out->score);
+  if (summary_out->validates && summary_out->validates_to < UINT64_MAX) {
+    evidence = summary_out->validates_to + 1;
+  }
+  if ((!summary_out->validates && !summary_out->promising)
+      || evidence <= oldlength || summary_out->validates_to == UINT64_MAX
+      || summary_out->validates_to + 1 < evidence) {
+    goto done;
+  }
+  proven = (evidence - oldlength) / bs;
+  if (proven < GIF_REASSEMBLY_PHASE_PROBE_MIN_BLOCKS || proven <= chain_blocks
+      || proven > chain_blocks + return_blocks
+      || (!summary_out->validates
+          && proven - chain_blocks < GIF_REASSEMBLY_RETURN_CONFIRM_BLOCKS)) {
+    goto done;
+  }
+  if (!gif_phase_run_capture(candidate, oldlength, chain_blocks + return_blocks,
+                             (uint32_t)proven, &summary_out->run_proof)) {
+    status = GIF_RETURN_UNAVAILABLE;
+    goto done;
+  }
+  if (gif_reassembly_checkpoint_requested()) {
+    status = GIF_RETURN_CANCELLED;
+    goto done;
+  }
+  *proven_return_out = (uint32_t)proven - chain_blocks;
+  status = GIF_RETURN_PROVEN;
+done:
+  if (status != GIF_RETURN_PROVEN) {
+    summary_out->run_proof.valid = false;
+    *proven_return_out = 0;
+  }
+  return status;
+}
+
+static inline bool gif_reassembly_probe_nonlocal_return_internal(
+    int id, CarveInfo *candidate, uint64_t oldlength,
+    const GIFCarveState *base_state, int64_t actualblocknumber,
+    int64_t previous_apparentblocknumber, int64_t return_scan_window,
+    bool matching_gap_only, bool allow_return_regression,
+    uint32_t return_confirm_blocks,
+    GIFValidationSummary *summary_out, uint32_t *chain_blocks_out,
+    uint32_t *return_blocks_out, int64_t *return_start_out,
+    uint32_t fixed_chain_blocks, int64_t fixed_return_start,
+    GIFReturnRefinementStatus *refinement_out) {
   uint64_t slot = blockvector_get_num_blocks(candidate->b) - 1;
   uint64_t old_blocks = blockvector_get_num_blocks(candidate->b);
   uint64_t apparent_blocks =
@@ -3808,16 +4105,12 @@ static inline bool gif_reassembly_probe_nonlocal_return(
   int64_t best_return_start = -1;
   uint32_t chain_phase_offset = 0;
   bool chain_phase_valid = false;
-  GIFCarveState chain_state = {0};
-  GIFCarveState trial_state = {0};
-  GIFValidationSummary chain_summary = {0};
-  GIFValidationSummary best_summary = {0};
-  GIFValidationSummary trial_summary = {0};
   bool ok = false;
   bool classified_chain_start = false;
   bool strict_return_proof =
       allow_return_regression
       || (base_state && base_state->reassembly_return_pending);
+  GIFReturnRefinementStatus refinement = GIF_RETURN_UNAVAILABLE;
 
   memset(summary_out, 0, sizeof(*summary_out));
   if (chain_blocks_out) {
@@ -3829,13 +4122,19 @@ static inline bool gif_reassembly_probe_nonlocal_return(
   if (return_start_out) {
     *return_start_out = -1;
   }
+  if (refinement_out) {
+    *refinement_out = GIF_RETURN_UNAVAILABLE;
+  }
   (void)id;
 
   if (!candidate || previous_apparentblocknumber < 0
       || first_apparent < 0 || apparent_blocks == 0
       || return_scan_window <= 0 || return_confirm_blocks == 0
       || return_confirm_blocks
-             > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS) {
+             > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS
+      || fixed_chain_blocks > GIF_REASSEMBLY_NONLOCAL_CHAIN_PROBE_BLOCKS
+      || (fixed_chain_blocks > 0
+          && (fixed_return_start < 0 || (uint64_t)fixed_return_start >= apparent_blocks))) {
     return false;
   }
 
@@ -3862,8 +4161,29 @@ static inline bool gif_reassembly_probe_nonlocal_return(
   }
 
   if (gif_reassembly_checkpoint_requested()) {
+    if (refinement_out) {
+      *refinement_out = GIF_RETURN_CANCELLED;
+    }
     return false;
   }
+
+  // Per-call scratch is not serialized; keep large caller frames off worker stacks.
+  struct {
+    GIFCarveState chain_state;
+    GIFCarveState trial_state;
+    GIFCarveState prior_chain_state;
+    GIFValidationSummary chain_summary;
+    GIFValidationSummary best_summary;
+    GIFValidationSummary trial_summary;
+    GIFValidationSummary return_summary;
+  } *scratch = calloc(1, sizeof(*scratch));
+  if (!scratch && fixed_chain_blocks > 0) {
+    if (refinement_out) {
+      *refinement_out = GIF_RETURN_RESOURCE_REFUSED;
+    }
+    return false;
+  }
+  check_memory_allocation(scratch, __LINE__, __FILE__, "GIF scratch");
 
   classified_chain_start =
       filemirror_get_blocktype(scalpel_state.filemirror, actualblocknumber,
@@ -3875,10 +4195,10 @@ static inline bool gif_reassembly_probe_nonlocal_return(
   first_oldlength = inflate_blockvector_single_block(candidate->b, slot);
 
   if (base_state) {
-    chain_state = *base_state;
+    scratch->chain_state = *base_state;
   }
-  gif_reassembly_validate_local_probe(candidate, &chain_state, &chain_summary);
-  best_summary = chain_summary;
+  gif_reassembly_validate_local_impl(candidate, &scratch->chain_state, &scratch->chain_summary, fixed_chain_blocks == 0);
+  scratch->best_summary = scratch->chain_summary;
   if (base_state
       && base_state->reassembly_phase_hint_valid
       && base_state->reassembly_phase_hint_length == oldlength) {
@@ -3895,7 +4215,13 @@ static inline bool gif_reassembly_probe_nonlocal_return(
     int64_t last_return_offset =
         matching_gap_only ? first_return_offset + 1 : return_scan_window;
 
-    if (first_return_offset >= return_scan_window) {
+    if (fixed_chain_blocks > 0) {
+      // Refinement must test this exact saved model, not a different chain or
+      // return start that happens to share its first block.
+      first_return_offset = 0;
+      last_return_offset = chain_blocks == fixed_chain_blocks ? 1 : 0;
+    }
+    else if (first_return_offset >= return_scan_window) {
       break;
     }
 
@@ -3903,18 +4229,25 @@ static inline bool gif_reassembly_probe_nonlocal_return(
          j < last_return_offset;
          ++j) {
       int64_t return_apparent =
-          (return_start + j) % (int64_t)apparent_blocks;
+          fixed_chain_blocks > 0 ? fixed_return_start
+              : (return_start + j) % (int64_t)apparent_blocks;
       int64_t return_actual;
       uint64_t return_slot = old_blocks + (uint64_t)chain_blocks - 1;
       uint64_t return_oldlengths[
           GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS] = {0};
       uint32_t return_blocks = 0;
       uint32_t last_probed_blocks = 0;
-      GIFValidationSummary return_summary = {0};
+      memset(&scratch->return_summary, 0, sizeof(scratch->return_summary));
       bool select_return = false;
-      bool return_collides_with_chain = false;
+      bool return_boundary = false;
       bool return_regressed = false;
+      uint32_t confirmed_return_blocks = 0;
+      uint32_t return_limit = GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS - chain_blocks;
       int summary_cmp;
+
+      if (return_limit > return_confirm_blocks) {
+        return_limit = return_confirm_blocks;
+      }
 
       if (apparent_block_in_blockvector(candidate->b, return_apparent)) {
         continue;
@@ -3924,6 +4257,7 @@ static inline bool gif_reassembly_probe_nonlocal_return(
           filemirror_actual_blocknumber(scalpel_state.filemirror,
                                         return_apparent);
       if (return_actual < 0
+          || gif_reassembly_has_actual_block(candidate->b, return_actual)
           || filemirror_get_blocktype(scalpel_state.filemirror, return_actual,
                                       candidate->needleidx)
                  == BLOCK_CONFIDENCE_INVALID
@@ -3941,25 +4275,25 @@ static inline bool gif_reassembly_probe_nonlocal_return(
                                            return_apparent);
       return_oldlengths[0] =
           inflate_blockvector_single_block(candidate->b, return_slot);
-      trial_state = chain_state;
-      gif_reassembly_validate_local_probe(candidate, &trial_state,
-                                          &trial_summary);
+      scratch->trial_state = scratch->chain_state;
+      gif_reassembly_validate_local_impl(candidate, &scratch->trial_state,
+                                          &scratch->trial_summary, fixed_chain_blocks == 0);
       // A valid return can cross an LZW boundary that temporarily lowers the
       // parser score, so probe a short contiguous prefix before rejecting it.
-      return_summary = trial_summary;
+      scratch->return_summary = scratch->trial_summary;
       return_blocks = 1;
       last_probed_blocks = 1;
       return_regressed =
-          gif_reassembly_compare_probe_summary(&trial_summary,
-                                               &chain_summary) < 0;
+          gif_reassembly_compare_probe_summary(&scratch->trial_summary,
+                                               &scratch->chain_summary) < 0;
       if (return_regressed && !strict_return_proof) {
         deflate_blockvector_single_block(candidate->b, return_slot,
                                          return_oldlengths[0]);
         resize_blockvector(candidate->b, return_slot);
         continue;
       }
-      while (!return_summary.validates
-             && return_blocks < return_confirm_blocks) {
+      while (!scratch->return_summary.validates
+             && return_blocks < return_limit) {
         int64_t next_return_apparent =
             (return_apparent + (int64_t)return_blocks)
             % (int64_t)apparent_blocks;
@@ -3968,17 +4302,14 @@ static inline bool gif_reassembly_probe_nonlocal_return(
 
         if (apparent_block_in_blockvector(candidate->b,
                                           next_return_apparent)) {
-          if (next_return_apparent >= first_apparent
-              && (uint64_t)(next_return_apparent - first_apparent)
-                     < chain_blocks) {
-            return_collides_with_chain = true;
-          }
+          return_boundary = true;
           break;
         }
 
         next_return_actual = filemirror_actual_blocknumber(
             scalpel_state.filemirror, next_return_apparent);
         if (next_return_actual < 0
+            || gif_reassembly_has_actual_block(candidate->b, next_return_actual)
             || filemirror_get_blocktype(scalpel_state.filemirror,
                                         next_return_actual,
                                         candidate->needleidx)
@@ -3986,6 +4317,7 @@ static inline bool gif_reassembly_probe_nonlocal_return(
             || filemirror_actual_block_covered(scalpel_state.filemirror,
                                                next_return_actual)
             || gif_reassembly_checkpoint_requested()) {
+          return_boundary = true;
           break;
         }
 
@@ -4000,18 +4332,18 @@ static inline bool gif_reassembly_probe_nonlocal_return(
         // so long semantic plateaus require logarithmically many decoder
         // calls while still finding a short confirmation quickly.
         if ((return_blocks & (return_blocks - 1)) != 0
-            && return_blocks < return_confirm_blocks) {
+            && return_blocks < return_limit) {
           continue;
         }
 
-        trial_state = chain_state;
-        gif_reassembly_validate_local_probe(candidate, &trial_state,
-                                            &trial_summary);
+        scratch->trial_state = scratch->chain_state;
+        gif_reassembly_validate_local_impl(candidate, &scratch->trial_state,
+                                            &scratch->trial_summary, fixed_chain_blocks == 0);
         last_probed_blocks = return_blocks;
-        return_summary = trial_summary;
+        scratch->return_summary = scratch->trial_summary;
         return_regressed =
-            gif_reassembly_compare_probe_summary(&trial_summary,
-                                                 &chain_summary) < 0;
+            gif_reassembly_compare_probe_summary(&scratch->trial_summary,
+                                                 &scratch->chain_summary) < 0;
         if (return_regressed
             && (!strict_return_proof
                 || return_blocks
@@ -4021,30 +4353,55 @@ static inline bool gif_reassembly_probe_nonlocal_return(
       }
 
       if (!return_regressed && last_probed_blocks < return_blocks) {
-        trial_state = chain_state;
-        gif_reassembly_validate_local_probe(candidate, &trial_state,
-                                            &trial_summary);
+        scratch->trial_state = scratch->chain_state;
+        gif_reassembly_validate_local_impl(candidate, &scratch->trial_state,
+                                            &scratch->trial_summary, fixed_chain_blocks == 0);
         last_probed_blocks = return_blocks;
-        if (gif_reassembly_compare_probe_summary(&trial_summary,
-                                                 &chain_summary) < 0) {
+        if (gif_reassembly_compare_probe_summary(&scratch->trial_summary,
+                                                 &scratch->chain_summary) < 0) {
           return_regressed = true;
         }
         else {
-          return_summary = trial_summary;
+          scratch->return_summary = scratch->trial_summary;
         }
       }
 
-      // A return path that reaches its displaced chain would have to reuse
-      // physical blocks, so it cannot represent a complete file.
+      confirmed_return_blocks = return_blocks;
+      return_boundary = return_boundary
+          || (return_limit < return_confirm_blocks && return_blocks == return_limit);
+      if (fixed_chain_blocks > 0 && return_regressed) {
+        // A completed terminal regression rejects this model. Do not retry
+        // from a shorter successful decode or reinterpret it as a plateau.
+        refinement = GIF_RETURN_REGRESSED;
+      }
+      else if (fixed_chain_blocks > 0
+          || (strict_return_proof && return_boundary && !return_regressed)) {
+        GIFReturnRefinementStatus confirmed = gif_reassembly_confirm_return_prefix(
+            candidate, oldlength, base_state, &scratch->chain_summary,
+            chain_blocks, return_blocks, &scratch->trial_state, &scratch->trial_summary,
+            &confirmed_return_blocks);
+        refinement = confirmed;
+        if (confirmed == GIF_RETURN_PROVEN) {
+          // The unavailable/duplicate block was never appended. Retain only the
+          // cold-proven prefix, with the complete tested witness bound to it.
+          scratch->return_summary = scratch->trial_summary;
+          return_boundary = false;
+        }
+        else if (fixed_chain_blocks > 0) {
+          return_boundary = true;
+        }
+      }
+
+      // An unconfirmed collision or a regressed terminal decode cannot be
+      // rescued by an earlier, shorter positive trial of the same path.
       // GIF parsing can remain on a semantic plateau for several correct
       // blocks. Keep the bounded return trial only when the complete probe
       // eventually produces stronger evidence than the displaced chain.
-      if ((strict_return_proof && return_collides_with_chain
-           && !return_summary.validates)
+      if ((strict_return_proof && return_boundary)
           || return_regressed
-          || (!return_summary.validates
-              && gif_reassembly_compare_probe_summary(&return_summary,
-                                                      &chain_summary) <= 0)) {
+          || (!scratch->return_summary.validates
+              && gif_reassembly_compare_probe_summary(&scratch->return_summary,
+                                                      &scratch->chain_summary) <= 0)) {
         while (return_blocks > 0) {
           uint64_t return_index = return_slot + return_blocks - 1;
           deflate_blockvector_single_block(
@@ -4057,28 +4414,28 @@ static inline bool gif_reassembly_probe_nonlocal_return(
       }
 
       summary_cmp = gif_reassembly_compare_probe_summary(
-          &return_summary, &best_summary);
+          &scratch->return_summary, &scratch->best_summary);
 
-      if (return_summary.validates != best_summary.validates) {
-        select_return = return_summary.validates;
+      if (scratch->return_summary.validates != scratch->best_summary.validates) {
+        select_return = scratch->return_summary.validates;
       }
-      else if ((return_blocks > 0) != (best_return_blocks > 0)) {
-        select_return = return_blocks > 0;
+      else if ((confirmed_return_blocks > 0) != (best_return_blocks > 0)) {
+        select_return = confirmed_return_blocks > 0;
       }
       else if (summary_cmp != 0) {
         select_return = summary_cmp > 0;
       }
-      else if (return_blocks != best_return_blocks) {
-        select_return = return_blocks > best_return_blocks;
+      else if (confirmed_return_blocks != best_return_blocks) {
+        select_return = confirmed_return_blocks > best_return_blocks;
       }
       else if (return_blocks > 0 && chain_blocks != best_chain_blocks) {
         select_return = chain_blocks < best_chain_blocks;
       }
 
       if (select_return) {
-        best_summary = return_summary;
+        scratch->best_summary = scratch->return_summary;
         best_chain_blocks = chain_blocks;
-        best_return_blocks = return_blocks;
+        best_return_blocks = confirmed_return_blocks;
         best_return_start = return_apparent;
       }
 
@@ -4097,7 +4454,8 @@ static inline bool gif_reassembly_probe_nonlocal_return(
       }
     }
 
-    if (best_summary.validates
+    if (scratch->best_summary.validates
+        || (fixed_chain_blocks > 0 && chain_blocks == fixed_chain_blocks)
         || chain_blocks >= GIF_REASSEMBLY_NONLOCAL_CHAIN_PROBE_BLOCKS) {
       break;
     }
@@ -4109,7 +4467,7 @@ static inline bool gif_reassembly_probe_nonlocal_return(
       uint64_t chain_oldlength;
       uint32_t next_chain_phase_offset = 0;
       bool next_chain_phase_valid = false;
-      GIFCarveState prior_chain_state = chain_state;
+      scratch->prior_chain_state = scratch->chain_state;
 
       if ((uint64_t)next_apparent >= apparent_blocks
           || apparent_block_in_blockvector(candidate->b, next_apparent)) {
@@ -4140,20 +4498,20 @@ static inline bool gif_reassembly_probe_nonlocal_return(
             GIF_REASSEMBLY_PHASE_PROBE_MIN_HEADERS,
             &next_chain_phase_offset);
       }
-      gif_reassembly_validate_local_probe(candidate, &chain_state,
-                                          &trial_summary);
+      gif_reassembly_validate_local_impl(candidate, &scratch->chain_state,
+                                          &scratch->trial_summary, fixed_chain_blocks == 0);
       int chain_cmp =
-          gif_reassembly_compare_probe_summary(&trial_summary,
-                                               &chain_summary);
+          gif_reassembly_compare_probe_summary(&scratch->trial_summary,
+                                               &scratch->chain_summary);
       uint64_t required_chain_progress =
           scalpel_state.blocksize > GIF_REASSEMBLY_VALIDATE_SLACK
               ? (uint64_t)scalpel_state.blocksize
                     - GIF_REASSEMBLY_VALIDATE_SLACK
               : 1;
       bool chain_has_full_block_evidence =
-          chain_summary.validates
-          || (chain_summary.validates_to >= oldlength
-              && chain_summary.validates_to - oldlength
+          scratch->chain_summary.validates
+          || (scratch->chain_summary.validates_to >= oldlength
+              && scratch->chain_summary.validates_to - oldlength
                      >= required_chain_progress - 1);
       bool preserve_phase_plateau =
           chain_cmp == 0
@@ -4170,14 +4528,17 @@ static inline bool gif_reassembly_probe_nonlocal_return(
                 first_apparent, next_apparent, chain_blocks + 1,
                 chain_cmp, next_chain_phase_valid ? 1 : 0,
                 chain_has_full_block_evidence ? 1 : 0,
-                trial_summary.validates_to,
-                trial_summary.score.completed_frames,
-                trial_summary.score.checkpoint_curpos,
-                trial_summary.score.last_good_row_pos,
-                trial_summary.score.last_normal_pos);
+                scratch->trial_summary.validates_to,
+                scratch->trial_summary.score.completed_frames,
+                scratch->trial_summary.score.checkpoint_curpos,
+                scratch->trial_summary.score.last_good_row_pos,
+                scratch->trial_summary.score.last_normal_pos);
       }
       if (chain_cmp < 0 || (chain_cmp == 0 && !preserve_phase_plateau)) {
-        chain_state = prior_chain_state;
+        if (fixed_chain_blocks > 0 && chain_cmp < 0) {
+          refinement = GIF_RETURN_REGRESSED;
+        }
+        scratch->chain_state = scratch->prior_chain_state;
         deflate_blockvector_single_block(candidate->b, chain_slot,
                                          chain_oldlength);
         resize_blockvector(candidate->b, chain_slot);
@@ -4185,13 +4546,13 @@ static inline bool gif_reassembly_probe_nonlocal_return(
       }
 
       chain_oldlengths[chain_blocks - 1] = chain_oldlength;
-      chain_summary = trial_summary;
+      scratch->chain_summary = scratch->trial_summary;
       chain_phase_valid = next_chain_phase_valid;
       chain_phase_offset = next_chain_phase_offset;
       chain_blocks++;
       if (best_return_blocks == 0) {
         int best_cmp = gif_reassembly_compare_probe_summary(
-            &chain_summary, &best_summary);
+            &scratch->chain_summary, &scratch->best_summary);
 
         // A phase-consistent chain remains useful structural evidence while
         // the decoder is between semantic checkpoints.
@@ -4199,21 +4560,11 @@ static inline bool gif_reassembly_probe_nonlocal_return(
             || (best_cmp == 0
                 && chain_phase_valid
                 && chain_blocks > best_chain_blocks)) {
-          best_summary = chain_summary;
+          scratch->best_summary = scratch->chain_summary;
           best_chain_blocks = chain_blocks;
         }
       }
     }
-  }
-
-  if (chain_blocks_out) {
-    *chain_blocks_out = best_chain_blocks;
-  }
-  if (return_blocks_out) {
-    *return_blocks_out = best_return_blocks;
-  }
-  if (return_start_out) {
-    *return_start_out = best_return_start;
   }
 
   while (chain_blocks > 1) {
@@ -4230,10 +4581,84 @@ static inline bool gif_reassembly_probe_nonlocal_return(
     inflate_blockvector_single_block(candidate->b, slot);
   }
 
-  if (ok) {
-    *summary_out = best_summary;
+  if (gif_reassembly_checkpoint_requested()) {
+    ok = false;
+    refinement = GIF_RETURN_CANCELLED;
   }
+  if (fixed_chain_blocks > 0 && refinement != GIF_RETURN_PROVEN) {
+    ok = false;
+  }
+  if (refinement_out) {
+    *refinement_out = refinement;
+  }
+  if (ok) {
+    if (chain_blocks_out) {
+      *chain_blocks_out = best_chain_blocks;
+    }
+    if (return_blocks_out) {
+      *return_blocks_out = best_return_blocks;
+    }
+    if (return_start_out) {
+      *return_start_out = best_return_start;
+    }
+    *summary_out = scratch->best_summary;
+  }
+  free(scratch);
   return ok;
+}
+
+static inline bool gif_reassembly_probe_nonlocal_return(
+    int id, CarveInfo *candidate, uint64_t oldlength,
+    const GIFCarveState *base_state, int64_t actualblocknumber,
+    int64_t previous_apparentblocknumber, int64_t return_scan_window,
+    bool matching_gap_only, bool allow_return_regression,
+    uint32_t return_confirm_blocks,
+    GIFValidationSummary *summary_out, uint32_t *chain_blocks_out,
+    uint32_t *return_blocks_out, int64_t *return_start_out) {
+  return gif_reassembly_probe_nonlocal_return_internal(
+      id, candidate, oldlength, base_state, actualblocknumber,
+      previous_apparentblocknumber, return_scan_window, matching_gap_only,
+      allow_return_regression, return_confirm_blocks, summary_out,
+      chain_blocks_out, return_blocks_out, return_start_out, 0, -1, NULL);
+}
+
+static inline GIFReturnRefinementStatus gif_reassembly_refine_return(
+    CarveInfo *candidate, uint64_t oldlength, const GIFCarveState *base_state,
+    int64_t first_apparent, uint32_t chain_blocks, int64_t return_start,
+    GIFValidationSummary *summary_out, uint32_t *proven_return_out) {
+  GIFReturnRefinementStatus status = GIF_RETURN_UNAVAILABLE;
+  int64_t actual;
+  uint32_t confirmed_chain = 0;
+  int64_t confirmed_start = -1;
+  memset(summary_out, 0, sizeof(*summary_out));
+  *proven_return_out = 0;
+  if (gif_reassembly_checkpoint_requested()) {
+    return GIF_RETURN_CANCELLED;
+  }
+  if (!candidate || !candidate->b || !base_state || !scalpel_state.filemirror
+      || !gif_reassembly_current_apparent_block_valid(first_apparent)
+      || chain_blocks == 0
+      || chain_blocks > GIF_REASSEMBLY_NONLOCAL_CHAIN_PROBE_BLOCKS) {
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  actual = filemirror_actual_blocknumber(scalpel_state.filemirror, first_apparent);
+  bool confirmed = gif_reassembly_probe_nonlocal_return_internal(
+      0, candidate, oldlength, base_state, actual, 0,
+      GIF_REASSEMBLY_GAP_SCAN_WINDOW, true, true,
+      GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS, summary_out,
+      &confirmed_chain, proven_return_out, &confirmed_start,
+      chain_blocks, return_start, &status);
+  if (status == GIF_RETURN_PROVEN
+      && (!confirmed || confirmed_chain != chain_blocks
+          || confirmed_start != return_start || *proven_return_out == 0
+          || !summary_out->run_proof.valid)) {
+    // An internal cold result is not success unless this exact model was
+    // actually selected and returned; a chain-only fallback is not its proof.
+    memset(summary_out, 0, sizeof(*summary_out));
+    *proven_return_out = 0;
+    status = GIF_RETURN_UNPROVEN;
+  }
+  return status;
 }
 
 static inline bool gif_reassembly_probe_nonlocal_potential(
@@ -4276,6 +4701,561 @@ static inline bool gif_reassembly_probe_nonlocal_potential(
   return ok;
 }
 
+static inline uint64_t gif_phase_prefix_mapping_hash(CarveInfo *candidate,
+                                                    uint64_t length);
+static inline bool gif_phase_run_capture(CarveInfo *candidate, uint64_t oldlength,
+                                         uint32_t appended, uint32_t proven,
+                                         GIFPhaseRunProof *proof);
+static inline uint32_t gif_phase_run_confirm(CarveInfo *candidate,
+                                            uint64_t oldlength,
+                                            const GIFCarveState *base_state,
+                                            GIFValidationSummary *summary);
+
+static inline uint64_t gif_phase_prefix_mapping_hash(CarveInfo *candidate,
+                                                    uint64_t length) {
+  uint64_t hash = 0;
+  for (uint64_t i = 0; i < length / scalpel_state.blocksize; i++) {
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    hash = XXH3_64bits_withSeed(&actual, sizeof(actual), hash);
+  }
+  return hash;
+}
+
+static inline bool gif_phase_run_capture(CarveInfo *candidate, uint64_t oldlength,
+                                         uint32_t appended, uint32_t proven,
+                                         GIFPhaseRunProof *proof) {
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  const char *data = blockvector_get_data_pointer(candidate->b);
+  memset(proof, 0, sizeof(*proof));
+  if (bs == 0 || oldlength % bs || length <= oldlength || proven == 0
+      || proven > appended || appended > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS
+      || CEILDIV(length - oldlength, bs) != appended) {
+    return false;
+  }
+  proof->blocksize = (uint32_t)bs;
+  proof->prefix_length = oldlength;
+  proof->prefix_hash = XXH3_64bits(data, oldlength);
+  proof->prefix_mapping_hash = gif_phase_prefix_mapping_hash(candidate, oldlength);
+  proof->witness_length = length - oldlength;
+  proof->tested_blocks = appended;
+  proof->proven_blocks = proven;
+  proof->witness_hash = proof->prefix_hash;
+  for (uint32_t i = 0; i < appended; i++) {
+    uint64_t offset = (uint64_t)i * bs;
+    uint64_t take = proof->witness_length - offset;
+    if (take > bs) {
+      take = bs;
+    }
+    proof->actual_blocks[i] = blockvector_get_actual_blocknumber(
+        candidate->b, oldlength / bs + i);
+    if (proof->actual_blocks[i] < 0) {
+      return false;
+    }
+    proof->witness_hash = XXH3_64bits_withSeed(data + oldlength + offset, take,
+                                             proof->witness_hash);
+  }
+  proof->valid = true;
+  return true;
+}
+
+// Check both the retained mapping and the bytes which established the proof.
+// No new decoder decision or whole-image search is made during checkpointing.
+static inline bool gif_phase_run_matches_length(CarveInfo *candidate,
+                                                const GIFPhaseRunProof *proof,
+                                                uint64_t length) {
+  uint64_t bs = scalpel_state.blocksize;
+  const char *data;
+  uint64_t hash;
+  if (!candidate || !candidate->b || !proof || !proof->valid || bs == 0
+      || !scalpel_state.filemirror
+      || proof->blocksize != bs || proof->prefix_length % bs
+      || proof->tested_blocks == 0
+      || proof->tested_blocks > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS
+      || proof->proven_blocks == 0 || proof->proven_blocks > proof->tested_blocks
+      || proof->witness_length == 0
+      || proof->witness_length > (uint64_t)proof->tested_blocks * bs
+      || CEILDIV(proof->witness_length, bs) != proof->tested_blocks
+      || proof->prefix_length > UINT64_MAX - (uint64_t)proof->tested_blocks * bs) {
+    return false;
+  }
+  uint64_t physical_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), bs);
+  if (length > blockvector_get_data_length(candidate->b)
+      || length < proof->prefix_length
+      || length > proof->prefix_length + (uint64_t)proof->proven_blocks * bs
+      || length > proof->prefix_length + proof->witness_length
+      || blockvector_get_num_blocks(candidate->b) < CEILDIV(length, bs)) {
+    return false;
+  }
+  data = blockvector_get_data_pointer(candidate->b);
+  if (XXH3_64bits(data, proof->prefix_length) != proof->prefix_hash
+      || gif_phase_prefix_mapping_hash(candidate, proof->prefix_length)
+             != proof->prefix_mapping_hash) {
+    return false;
+  }
+  for (uint64_t i = 0; i < proof->prefix_length / bs; i++) {
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    if (actual < 0
+        || (uint64_t)actual >= physical_blocks
+        || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual) < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      return false;
+    }
+  }
+  hash = proof->prefix_hash;
+  for (uint32_t i = 0; i < proof->tested_blocks; i++) {
+    int64_t actual = proof->actual_blocks[i];
+    uint64_t offset = (uint64_t)i * bs;
+    uint64_t take = proof->witness_length - offset;
+    uint64_t available = 0;
+    if (take > bs) {
+      take = bs;
+    }
+    if (actual < 0
+        || (uint64_t)actual >= physical_blocks
+        || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual) < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      return false;
+    }
+    const char *witness = filemirror_actual_block_data_pointer(
+        scalpel_state.filemirror, actual, &available);
+    if (!witness || available < take) {
+      return false;
+    }
+    if (length > proof->prefix_length + offset) {
+      uint64_t retained = length - proof->prefix_length - offset;
+      if (retained > take) {
+        retained = take;
+      }
+      if (blockvector_get_actual_blocknumber(candidate->b,
+              proof->prefix_length / bs + i) != actual
+          || memcmp(data + proof->prefix_length + offset, witness, retained)) {
+        return false;
+      }
+    }
+    hash = XXH3_64bits_withSeed(witness, take, hash);
+  }
+  return hash == proof->witness_hash;
+}
+
+static inline bool gif_phase_run_matches(CarveInfo *candidate,
+                                         const GIFPhaseRunProof *proof) {
+  return candidate && candidate->b
+         && gif_phase_run_matches_length(
+                candidate, proof, blockvector_get_data_length(candidate->b));
+}
+
+// A changed speculative branch cannot inherit the old return proof. Retain
+// only its matching prefix, still checking the entire original witness.
+static inline uint64_t gif_phase_run_retained_length(
+    CarveInfo *candidate, const GIFPhaseRunProof *proof) {
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t length;
+  uint64_t retained;
+  if (!candidate || !candidate->b || !proof || !proof->valid || bs == 0
+      || proof->prefix_length % bs || proof->proven_blocks == 0
+      || proof->proven_blocks > GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS
+      || proof->prefix_length > UINT64_MAX - (uint64_t)proof->proven_blocks * bs) {
+    return 0;
+  }
+  length = blockvector_get_data_length(candidate->b);
+  retained = proof->prefix_length;
+  for (uint32_t i = 0; i < proof->proven_blocks && retained < length
+                       && retained - proof->prefix_length < proof->witness_length; i++) {
+    uint64_t slot = proof->prefix_length / bs + i;
+    uint64_t take = proof->witness_length - (retained - proof->prefix_length);
+    if (slot >= blockvector_get_num_blocks(candidate->b)
+        || blockvector_get_actual_blocknumber(candidate->b, slot)
+               != proof->actual_blocks[i]) {
+      break;
+    }
+    if (take > bs) {
+      take = bs;
+    }
+    if (take > length - retained) {
+      take = length - retained;
+    }
+    retained += take;
+  }
+  return retained > proof->prefix_length && retained < length
+         && gif_phase_run_matches_length(candidate, proof, retained)
+             ? retained : 0;
+}
+
+static inline uint32_t gif_phase_run_confirm(CarveInfo *candidate,
+                                            uint64_t oldlength,
+                                            const GIFCarveState *base_state,
+                                            GIFValidationSummary *summary) {
+  uint64_t bs = scalpel_state.blocksize;
+  GIFReassemblyScore base_score = {0};
+  GIFCarveState trial_state = *base_state;
+  gif_reassembly_capture_score_from_state(base_state, &base_score);
+  gif_reassembly_validate_local_probe(candidate, &trial_state, summary);
+  uint64_t evidence = gif_reassembly_score_covered_length(&summary->score);
+  if (summary->validates || (evidence > oldlength
+                            && (evidence - oldlength) / bs
+                                   >= GIF_REASSEMBLY_PHASE_PROBE_MIN_BLOCKS)) {
+    GIFCarveState cold = {0};
+    gif_reassembly_validate_local_probe(candidate, &cold, summary);
+    evidence = gif_reassembly_score_covered_length(&summary->score);
+  }
+  if (summary->validates && summary->validates_to >= oldlength
+      && summary->validates_to < UINT64_MAX) {
+    return (uint32_t)CEILDIV(summary->validates_to + 1 - oldlength, bs);
+  }
+  if (summary->promising
+      && gif_reassembly_score_not_regressed(&summary->score, &base_score)
+      && evidence > oldlength
+      && (evidence - oldlength) / bs >= GIF_REASSEMBLY_PHASE_PROBE_MIN_BLOCKS
+      && summary->validates_to < UINT64_MAX && summary->validates_to + 1 >= evidence) {
+    return (uint32_t)((evidence - oldlength) / bs);
+  }
+  return 0;
+}
+
+static inline bool gif_reassembly_probe_phase_run(
+    CarveInfo *candidate, uint64_t oldlength,
+    const GIFCarveState *base_state, int64_t first_apparent,
+    uint32_t phase_offset, uint8_t phase_threshold,
+    GIFValidationSummary *summary_out, uint32_t *blocks_out);
+
+static inline bool gif_reassembly_probe_phase_run(
+    CarveInfo *candidate, uint64_t oldlength,
+    const GIFCarveState *base_state, int64_t first_apparent,
+    uint32_t phase_offset, uint8_t phase_threshold,
+    GIFValidationSummary *summary_out, uint32_t *blocks_out) {
+  uint64_t oldlengths[GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS] = {0};
+  uint64_t old_blocks;
+  uint64_t apparent_blocks;
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t maximum;
+  uint32_t appended = 0;
+  uint32_t proven = 0;
+  uint32_t last_probed = 0;
+  GIFValidationSummary best = {0};
+  int64_t saved_apparent;
+
+  if (!candidate || !candidate->b || !summary_out || !blocks_out) {
+    return false;
+  }
+  old_blocks = blockvector_get_num_blocks(candidate->b);
+  apparent_blocks = filemirror_apparent_blocks(scalpel_state.filemirror);
+  *blocks_out = 0;
+  memset(summary_out, 0, sizeof(*summary_out));
+  if (!base_state || old_blocks == 0 || bs == 0 || oldlength % bs != 0
+      || oldlength / bs != old_blocks - 1 || first_apparent < 0
+      || (uint64_t)first_apparent >= apparent_blocks
+      || bs > (UINT64_MAX - oldlength)
+                   / GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS) {
+    return false;
+  }
+  if (!scalpel_state.search_specs || candidate->needleidx < 0
+      || (uint32_t)candidate->needleidx >= scalpel_state.num_specs) {
+    return false;
+  }
+  maximum = scalpel_state.search_specs[candidate->needleidx].MAXIMUMSIZE;
+  saved_apparent = blockvector_get_apparent_blocknumber(candidate->b,
+                                                       old_blocks - 1);
+  deflate_blockvector_single_block(candidate->b, old_blocks - 1, oldlength);
+  blockvector_set_apparent_blocknumber(candidate->b, old_blocks - 1, -1);
+
+  // Row-level evidence can stall even on a correct LZW stream. Keep this
+  // lookahead temporary; matching sub-block phases alone never prove a run.
+  while (appended < GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS) {
+    uint64_t next = (uint64_t)first_apparent + appended;
+    uint64_t slot = old_blocks - 1 + appended;
+    uint32_t next_offset = 0;
+    int64_t actual;
+    if (next >= apparent_blocks || next > INT64_MAX
+        || oldlength > maximum || (uint64_t)(appended + 1) > (maximum - oldlength) / bs
+        || apparent_block_in_blockvector(candidate->b, (int64_t)next)
+        || gif_reassembly_checkpoint_requested()) {
+      break;
+    }
+    actual = filemirror_actual_blocknumber(scalpel_state.filemirror,
+                                           (int64_t)next);
+    if (actual < 0
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || filemirror_get_blocktype(scalpel_state.filemirror, actual,
+                                    candidate->needleidx) == BLOCK_CONFIDENCE_INVALID
+        || !gif_reassembly_block_phase_continuation(
+               (int64_t)next, phase_offset, phase_threshold,
+               GIF_REASSEMBLY_PHASE_PROBE_MIN_HEADERS, &next_offset)) {
+      break;
+    }
+    resize_blockvector(candidate->b, slot + 1);
+    blockvector_set_apparent_blocknumber(candidate->b, slot, (int64_t)next);
+    oldlengths[appended] = inflate_blockvector_single_block(candidate->b, slot);
+    appended++;
+    phase_offset = next_offset;
+    if ((appended & (appended - 1)) != 0) {
+      continue;
+    }
+
+    GIFValidationSummary trial = {0};
+    last_probed = appended;
+    proven = gif_phase_run_confirm(candidate, oldlength, base_state, &trial);
+    if (proven > 0) {
+      best = trial;
+      break;
+    }
+    if (!trial.promising) {
+      break;
+    }
+  }
+
+  if (proven == 0 && appended > last_probed
+      && !gif_reassembly_checkpoint_requested()) {
+    proven = gif_phase_run_confirm(candidate, oldlength, base_state, &best);
+  }
+  if (gif_reassembly_checkpoint_requested() || proven > appended) {
+    proven = 0;
+  }
+  if (proven > 0 && !gif_phase_run_capture(candidate, oldlength, appended,
+                                          proven, &best.run_proof)) {
+    proven = 0;
+  }
+  while (appended > 0) {
+    uint64_t slot = old_blocks - 1 + appended - 1;
+    deflate_blockvector_single_block(candidate->b, slot,
+                                     oldlengths[appended - 1]);
+    resize_blockvector(candidate->b, slot + (appended == 1 ? 1 : 0));
+    appended--;
+  }
+  blockvector_set_apparent_blocknumber(candidate->b, old_blocks - 1,
+                                       saved_apparent);
+  if (saved_apparent >= 0) {
+    inflate_blockvector_single_block(candidate->b, old_blocks - 1);
+  }
+  if (proven > 0 && !gif_reassembly_checkpoint_requested()) {
+    *summary_out = best;
+    *blocks_out = proven;
+    return true;
+  }
+  return false;
+}
+
+// The image and completed classifications are immutable. Mapping rebuilds
+// remove covered blocks monotonically, hence a changed view changes its count.
+// Shadow coverage does not renumber the view: inspect the incumbent/witness,
+// while ordinary scan guards check each next block. Reservations are tie hints.
+static inline bool gif_search_normalize(CarveInfo *candidate,
+                                        GIFCarveState *state,
+                                        GIFSearchProgress *progress) {
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  if (!progress->bound) {
+    return false;
+  }
+  bool incumbent_ok = true;
+  uint64_t count = filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (progress->best_choice >= 0) {
+    incumbent_ok = (uint64_t)progress->best_choice < count
+        && filemirror_actual_blocknumber(scalpel_state.filemirror,
+                                         progress->best_choice) == progress->best_actual
+        && gif_reassembly_actual_block_is_giflike(candidate, progress->best_actual);
+    uint64_t slot = scalpel_state.blocksize > 0
+        ? CEILDIV(length, scalpel_state.blocksize) : 0;
+    if (incumbent_ok && slot < blockvector_get_num_blocks(candidate->b)
+        && !progress->selected
+        && !(progress->include_local_forward
+             && progress->best_choice == progress->previous + 1)) {
+      incumbent_ok = gif_reassembly_slot_allows_choice(candidate, slot,
+                                                       progress->best_choice);
+    }
+    for (uint32_t i = 0; incumbent_ok && i < progress->best_chain_blocks; i++) {
+      int64_t apparent = progress->best_choice + i;
+      incumbent_ok = apparent >= 0 && (uint64_t)apparent < count
+          && gif_reassembly_actual_block_is_giflike(candidate,
+              filemirror_actual_blocknumber(scalpel_state.filemirror, apparent));
+    }
+    for (uint32_t i = 0; incumbent_ok && i < progress->best_return_blocks; i++) {
+      int64_t apparent = (progress->best_return_start + i) % (int64_t)count;
+      incumbent_ok = apparent >= 0
+          && gif_reassembly_actual_block_is_giflike(candidate,
+              filemirror_actual_blocknumber(scalpel_state.filemirror, apparent));
+    }
+  }
+  if (incumbent_ok && progress->blocksize == (uint64_t)scalpel_state.blocksize
+      && progress->source_length == length
+      && progress->prefix_hash == XXH3_64bits(
+          blockvector_get_data_pointer(candidate->b), length)
+      && progress->mapping_hash == gif_phase_prefix_mapping_hash(candidate, length)
+      && progress->apparent_count == count
+      && (!progress->best_probe_summary.run_proof.valid
+          || gif_phase_run_matches(candidate, &progress->best_probe_summary.run_proof))) {
+    return true;
+  }
+  // Route setters and successful consumption retire this ownership. An
+  // invalid unfinished selection must not leave its return evidence armed.
+  if (progress->owns_return) {
+    gif_reassembly_clear_return_start(state);
+  }
+  state->reassembly_phase_hint_checked = false;
+  state->reassembly_phase_hint_valid = false;
+  if (progress == &state->phase_progress) {
+    state->reassembly_phase_scan_exhausted = false;
+    state->reassembly_phase_scan_exhausted_length = 0;
+  }
+  if (progress == &state->completion_progress) {
+    state->reassembly_completion_probe_exhausted = false;
+    state->reassembly_completion_probe_exhausted_length = 0;
+  }
+  memset(progress, 0, sizeof(*progress));
+  gif_reassembly_store_state(candidate, state);
+  return false;
+}
+
+static inline void gif_search_begin(CarveInfo *candidate,
+                                    GIFSearchProgress *progress) {
+  memset(progress, 0, sizeof(*progress));
+  progress->bound = progress->active = true;
+  progress->source_length = blockvector_get_data_length(candidate->b);
+  progress->prefix_hash = XXH3_64bits(blockvector_get_data_pointer(candidate->b),
+                                    progress->source_length);
+  progress->mapping_hash = gif_phase_prefix_mapping_hash(candidate, progress->source_length);
+  progress->apparent_count = filemirror_apparent_blocks(scalpel_state.filemirror);
+  progress->blocksize = scalpel_state.blocksize;
+  progress->best_choice = -1;
+  progress->best_actual = -1;
+}
+
+// Arm a selected route without discarding matching independent evidence for
+// the current prefix. Only this search owns the resulting return metadata.
+static inline void gif_search_set_return(CarveInfo *candidate,
+                                         GIFCarveState *state,
+                                         int64_t start, bool deferred,
+                                         uint32_t chain, uint32_t returning,
+                                         const GIFValidationSummary *summary) {
+  GIFPhaseRunProof prior = state->phase_run_proof;
+  prior.valid = gif_phase_run_matches(candidate, &prior);
+  gif_reassembly_set_return_start(state, start, deferred);
+  gif_reassembly_set_return_proof(state, chain, returning);
+  state->phase_run_proof = summary->run_proof.valid ? summary->run_proof : prior;
+  state->phase_progress.owns_return = state->reassembly_return_pending;
+  state->phase_progress.active = false;
+  state->phase_progress.selected = true;
+  state->phase_progress.selection_complete = true;
+}
+
+// Saved append searches cannot answer a committed-tail replacement query.
+// Check at use, not normalization: checkpoints may remove the empty slot.
+static inline bool gif_reassembly_append_slot(CarveInfo *candidate,
+                                               uint64_t slot) {
+  if (!candidate || !candidate->b || scalpel_state.blocksize <= 0) {
+    return false;
+  }
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  uint64_t blocks = blockvector_get_num_blocks(candidate->b);
+  uint64_t bs = (uint64_t)scalpel_state.blocksize;
+  return blocks > 0 && slot == blocks - 1 && length % bs == 0
+         && slot == length / bs
+         && blockvector_get_apparent_blocknumber(candidate->b, slot) < 0;
+}
+
+// Test a short adjacent chain followed by a displaced continuation. Preserve
+// the unfinished trial and charge only completed probes across checkpoints.
+static inline GIFReturnRefinementStatus gif_reassembly_probe_local_bridge(
+    CarveInfo *candidate, GIFCarveState *state, int64_t previous,
+    uint32_t phase_offset, uint8_t phase_threshold,
+    GIFValidationSummary *summary, uint32_t *chain_out,
+    uint32_t *return_blocks_out, int64_t *return_start_out) {
+  GIFSearchProgress *progress = &state->phase_progress;
+  uint32_t phases[GIF_REASSEMBLY_NONLOCAL_CHAIN_PROBE_BLOCKS + 1] = {0};
+  uint64_t count = filemirror_apparent_blocks(scalpel_state.filemirror);
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  uint32_t chains = 0;
+  int64_t local;
+
+  memset(summary, 0, sizeof(*summary));
+  *chain_out = *return_blocks_out = 0;
+  *return_start_out = -1;
+  if (!gif_reassembly_append_slot(candidate,
+          blockvector_get_num_blocks(candidate->b) - 1)) {
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  if (progress->bridge_complete) {
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  if (previous < 0 || count == 0 || count > INT64_MAX
+      || (uint64_t)previous >= count - 1 || length == 0
+      || length % scalpel_state.blocksize != 0
+      || blockvector_get_apparent_blocknumber(candidate->b,
+             length / scalpel_state.blocksize - 1) != previous) {
+    progress->bridge_complete = true;
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  local = previous + 1;
+  phases[0] = phase_offset;
+  for (uint32_t chain = 1; chain <= GIF_REASSEMBLY_NONLOCAL_CHAIN_PROBE_BLOCKS; chain++) {
+    uint64_t next = (uint64_t)local + chain - 1;
+    if (gif_reassembly_checkpoint_requested()) {
+      return GIF_RETURN_CANCELLED;
+    }
+    if (next >= count || apparent_block_in_blockvector(candidate->b, (int64_t)next)) {
+      break;
+    }
+    int64_t actual = filemirror_actual_blocknumber(scalpel_state.filemirror, (int64_t)next);
+    if (!gif_reassembly_actual_block_is_giflike(candidate, actual)
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || !gif_reassembly_block_phase_continuation((int64_t)next,
+             phases[chain - 1], phase_threshold,
+             GIF_REASSEMBLY_PHASE_PROBE_MIN_HEADERS, &phases[chain])) {
+      break;
+    }
+    chains = chain;
+  }
+  if (chains == 0) {
+    progress->bridge_complete = true;
+    return GIF_RETURN_UNAVAILABLE;
+  }
+  for (uint64_t offset = progress->bridge_next_index; offset < count; offset++) {
+    uint64_t next = ((uint64_t)local + offset) % count;
+    uint32_t first_chain = progress->bridge_chain ? progress->bridge_chain : 1;
+    for (uint32_t chain = first_chain; chain <= chains; chain++) {
+      progress->bridge_next_index = offset;
+      progress->bridge_chain = chain;
+      if (gif_reassembly_checkpoint_requested()) {
+        return GIF_RETURN_CANCELLED;
+      }
+      if (progress->bridge_probes >= GIF_REASSEMBLY_PHASE_PROBE_SCAN_LIMIT) {
+        progress->bridge_complete = true;
+        return GIF_RETURN_UNAVAILABLE;
+      }
+      int64_t actual = filemirror_actual_blocknumber(scalpel_state.filemirror, (int64_t)next);
+      if (next >= (uint64_t)local && next < (uint64_t)local + chain) {
+        continue;
+      }
+      if (apparent_block_in_blockvector(candidate->b, (int64_t)next)
+          || !gif_reassembly_actual_block_is_giflike(candidate, actual)
+          || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+          || !gif_reassembly_block_matches_phase_probe_hint((int64_t)next,
+                phases[chain], phase_threshold)) {
+        continue;
+      }
+      uint32_t proven_return = 0;
+      GIFReturnRefinementStatus status = gif_reassembly_refine_return(candidate,
+          length, state, local, chain, (int64_t)next, summary, &proven_return);
+      if (status == GIF_RETURN_CANCELLED || status == GIF_RETURN_RESOURCE_REFUSED) {
+        return status;
+      }
+      progress->bridge_probes++;
+      progress->bridge_chain = chain + 1;
+      if (status == GIF_RETURN_PROVEN) {
+        *chain_out = chain;
+        *return_blocks_out = proven_return;
+        *return_start_out = (int64_t)next;
+        progress->bridge_complete = true;
+        return status;
+      }
+    }
+    progress->bridge_next_index = offset + 1;
+    progress->bridge_chain = 1;
+  }
+  progress->bridge_complete = true;
+  return GIF_RETURN_UNAVAILABLE;
+}
+
 static inline int64_t gif_reassembly_phase_probe_choice(
     CarveInfo *candidate, uint64_t slot, int64_t scan_start,
     int64_t scan_count, int64_t previous_apparentblocknumber,
@@ -4308,6 +5288,8 @@ static inline int64_t gif_reassembly_phase_probe_choice(
       include_local_forward
       || (state && state->reassembly_return_pending);
   GIFValidationSummary best_probe_summary = {0};
+  GIFSearchProgress *progress;
+  bool resource_refused = false;
 
   if (resume_after_out) {
     *resume_after_out = -1;
@@ -4317,8 +5299,43 @@ static inline int64_t gif_reassembly_phase_probe_choice(
     return -1;
   }
 
+  if (gif_reassembly_checkpoint_requested()) {
+    return -1;
+  }
+  if (!gif_reassembly_append_slot(candidate, slot)) {
+    return -1;
+  }
   oldlength = blockvector_get_data_length(candidate->b);
+  progress = &state->phase_progress;
+  if (progress->bound && !gif_search_normalize(candidate, state, progress)) {
+    state->reassembly_phase_scan_exhausted = false;
+    state->reassembly_phase_scan_exhausted_length = 0;
+    state->reassembly_phase_hint_checked = false;
+  }
+  if (progress->active) {
+    scan_start = progress->scan_start;
+    scan_count = progress->scan_count;
+    previous_apparentblocknumber = progress->previous;
+    include_local_forward = progress->include_local_forward;
+    strict_phase_proof = progress->strict_phase_proof;
+    backfill_mode = progress->backfill_mode;
+    deep_return_mode = progress->deep_return_mode;
+    probes = progress->probes;
+    best_choice = progress->best_choice;
+    best_reserved = progress->best_reserved;
+    best_confidence = progress->best_confidence;
+    best_chain_blocks = progress->best_chain_blocks;
+    best_return_blocks = progress->best_return_blocks;
+    best_return_start = progress->best_return_start;
+    best_local_chain_proven = progress->best_local_chain_proven;
+    best_local_chain_progress = progress->best_local_chain_progress;
+    best_overlaps_return_window = progress->best_overlaps_return_window;
+    best_probe_summary = progress->best_probe_summary;
+  }
   classified_anchor_pass = include_local_forward;
+  if (progress->active) {
+    classified_anchor_pass = progress->classified_anchor_pass;
+  }
   if (state->reassembly_phase_scan_exhausted
       && state->reassembly_phase_scan_exhausted_length == oldlength) {
     if (gif_reassembly_debug_candidate(candidate)) {
@@ -4391,14 +5408,69 @@ static inline int64_t gif_reassembly_phase_probe_choice(
         && scan_start > local_forward_cutoff;
   }
 
-phase_probe_restart:
-  probes = 0;
+  if (!progress->active) {
+    if (progress->owns_return) {
+      gif_reassembly_clear_return_start(state);
+    }
+    gif_search_begin(candidate, progress);
+    progress->scan_start = scan_start;
+    progress->scan_count = toconsider;
+    progress->previous = previous_apparentblocknumber;
+    progress->include_local_forward = include_local_forward;
+    progress->strict_phase_proof = strict_phase_proof;
+  }
+  if (progress->selection_complete) {
+    goto phase_probe_complete;
+  }
+
+  if (!progress->bridge_complete) {
+    GIFValidationSummary bridge_summary = {0};
+    uint32_t bridge_chain = 0;
+    uint32_t bridge_return_blocks = 0;
+    int64_t bridge_return_start = -1;
+
+    // Match the ordinary phase probe: only an explicit stronger local
+    // retry may reconsider a previously rejected adjacent block.
+    if (previous_apparentblocknumber < 0
+        || previous_apparentblocknumber >= apparent_blocks - 1
+        || (!include_local_forward
+            && !gif_reassembly_slot_allows_choice(candidate, slot,
+                  previous_apparentblocknumber + 1))) {
+      progress->bridge_complete = true;
+    }
+    else {
+      GIFReturnRefinementStatus status = gif_reassembly_probe_local_bridge(
+          candidate, state, previous_apparentblocknumber, phase_offset,
+          phase_threshold, &bridge_summary, &bridge_chain, &bridge_return_blocks,
+          &bridge_return_start);
+      if (status == GIF_RETURN_CANCELLED) {
+        goto phase_probe_save;
+      }
+      if (status == GIF_RETURN_RESOURCE_REFUSED) {
+        resource_refused = true;
+        goto phase_probe_save;
+      }
+      if (status == GIF_RETURN_PROVEN) {
+        best_choice = previous_apparentblocknumber + 1;
+        best_chain_blocks = bridge_chain;
+        best_return_blocks = bridge_return_blocks;
+        best_return_start = bridge_return_start;
+        best_probe_summary = bridge_summary;
+        progress->run_probe_done = true;
+        progress->final_probe_done = true;
+        goto phase_probe_complete;
+      }
+    }
+  }
+
+phase_probe_resume:
   probe_limit = backfill_mode || classified_anchor_pass
                     ? GIF_REASSEMBLY_PHASE_PROBE_SCAN_LIMIT
                           * GIF_REASSEMBLY_PHASE_ANCHOR_BACKFILL
                     : GIF_REASSEMBLY_PHASE_PROBE_SCAN_LIMIT;
 
-  for (int pass = 0; pass < (wrap_prefix_first ? 2 : 1); pass++) {
+  for (uint32_t pass = progress->pass;
+       pass < (wrap_prefix_first ? 2U : 1U); pass++) {
     int64_t pass_start = scan_start;
     int64_t pass_count = toconsider;
 
@@ -4416,7 +5488,7 @@ phase_probe_restart:
       }
     }
 
-    for (int64_t j = 0; j < pass_count; j++) {
+    for (int64_t j = progress->next_index; j < pass_count; j++) {
       int64_t apparentblocknumber = (pass_start + j) % apparent_blocks;
       int64_t anchor_actualblocknumber;
       BlockValidationDecision anchor_confidence;
@@ -4424,11 +5496,11 @@ phase_probe_restart:
           include_local_forward
           && previous_apparentblocknumber >= 0
           && apparentblocknumber == previous_apparentblocknumber + 1;
+      uint32_t first_backfill = progress->backfill;
 
       if (gif_reassembly_checkpoint_requested()) {
         gif_reassembly_set_scan_cursor(state, apparentblocknumber, oldlength);
-        gif_reassembly_store_state(candidate, state);
-        return -1;
+        goto phase_probe_save;
       }
 
       if (probes >= probe_limit) {
@@ -4446,6 +5518,8 @@ phase_probe_restart:
         goto phase_probe_complete;
       }
 
+      progress->next_index = j + 1;
+      progress->backfill = 0;
       if ((!retry_local_forward
            && !gif_reassembly_slot_allows_choice(candidate, slot,
                                                  apparentblocknumber))
@@ -4472,7 +5546,7 @@ phase_probe_restart:
         continue;
       }
 
-      for (int backfill = backfill_mode ? 1 : 0;
+      for (uint32_t backfill = first_backfill;
            backfill <= (backfill_mode || classified_anchor_pass
                             ? GIF_REASSEMBLY_PHASE_ANCHOR_BACKFILL
                             : 0);
@@ -4491,6 +5565,15 @@ phase_probe_restart:
         bool overlaps_return_window = false;
         bool probe_is_local_retry = false;
         bool return_path_proven = false;
+        bool refined_this_trial = false;
+        bool stop_after_trial = false;
+        uint32_t trial_charge = 1;
+
+        progress->next_index = j;
+        progress->backfill = backfill;
+        if (backfill_mode && backfill == 0) {
+          continue;
+        }
 
         if (probe_actualblocknumber < 0) {
           continue;
@@ -4515,23 +5598,39 @@ phase_probe_restart:
         if (gif_reassembly_checkpoint_requested()) {
           gif_reassembly_set_scan_cursor(state, probe_apparentblocknumber,
                                          oldlength);
-          gif_reassembly_store_state(candidate, state);
-          return -1;
+          goto phase_probe_save;
         }
 
         if (probes >= probe_limit) {
           goto phase_probe_complete;
         }
-        probes++;
-
-        gif_reassembly_probe_score(0, candidate, oldlength, state,
-                                   probe_actualblocknumber, &probe_summary);
+        if (progress->shallow_done && progress->shallow_actual == probe_actualblocknumber) {
+          probe_summary.validates = progress->shallow_validates;
+          probe_summary.promising = progress->shallow_promising;
+          probe_summary.validates_to = progress->shallow_validates_to;
+          probe_summary.score = progress->shallow_score;
+        }
+        else {
+          gif_reassembly_probe_score(0, candidate, oldlength, state,
+                                     probe_actualblocknumber, &probe_summary);
+          // This decoder call runs to completion; a later deep-probe pause
+          // must not redo its already completed single-block evidence.
+          progress->shallow_done = true;
+          progress->shallow_actual = probe_actualblocknumber;
+          progress->shallow_validates = probe_summary.validates;
+          progress->shallow_promising = probe_summary.promising;
+          progress->shallow_validates_to = probe_summary.validates_to;
+          progress->shallow_score = probe_summary.score;
+        }
+        if (gif_reassembly_checkpoint_requested()) {
+          goto phase_probe_save;
+        }
 
         if (gif_reassembly_debug_candidate(candidate)) {
           fprintf(stderr,
                   "[gifdbg] phase-probe-trial start=%" PRId64
                   " prev=%" PRId64 " choice=%" PRId64
-                  " actual=%" PRId64 " backfill=%d probe_vt=%" PRIu64
+                  " actual=%" PRId64 " backfill=%u probe_vt=%" PRIu64
                   " required=%" PRIu64 " probes=%u"
                   " score=(frames=%u,checkpoint=%" PRIu64
                   ",good=%" PRIu64 ",normal=%" PRIu64 ")\n",
@@ -4558,6 +5657,9 @@ phase_probe_restart:
             &deep_summary,
             &probe_chain_blocks, &probe_return_blocks,
             &probe_return_start);
+        if (gif_reassembly_checkpoint_requested()) {
+          goto phase_probe_save;
+        }
         if (deep_probe_ok && probe_return_blocks > 0
             && (uint64_t)probe_chain_blocks
                    <= (UINT64_MAX - oldlength)
@@ -4604,6 +5706,7 @@ phase_probe_restart:
           overlaps_return_window = true;
         }
 
+phase_probe_rank:
         local_chain_progress =
             probe_summary.validates_to >= minimum_probe_validates_to
             || probe_summary.score.checkpoint_curpos
@@ -4741,6 +5844,42 @@ phase_probe_restart:
             select_probe = reserved < best_reserved;
           }
 
+
+          if (select_probe && proven_return && !probe_summary.validates
+              && !refined_this_trial) {
+            // A shallow return may stop before corruption becomes visible.
+            // Confirm this exact route before replacing an established choice.
+            if (probe_limit - probes < trial_charge + 1) {
+              select_probe = false;
+            }
+            else {
+              GIFValidationSummary refined = {0};
+              uint32_t refined_return = 0;
+              GIFReturnRefinementStatus status = gif_reassembly_refine_return(
+                  candidate, oldlength, state, probe_apparentblocknumber,
+                  probe_chain_blocks, probe_return_start, &refined, &refined_return);
+              if (status == GIF_RETURN_CANCELLED) {
+                goto phase_probe_save;
+              }
+              if (status == GIF_RETURN_RESOURCE_REFUSED) {
+                resource_refused = true;
+                goto phase_probe_save;
+              }
+              trial_charge++;
+              if (status != GIF_RETURN_PROVEN) {
+                goto phase_probe_trial_complete;
+              }
+              refined_this_trial = true;
+              probe_summary = refined;
+              probe_return_blocks = refined_return;
+              overlaps_return_window = strict_phase_proof
+                  && probe_apparentblocknumber >= probe_return_start
+                  && (uint64_t)(probe_apparentblocknumber - probe_return_start)
+                         < probe_return_blocks;
+              goto phase_probe_rank;
+            }
+          }
+
           if (select_probe) {
             best_choice = probe_apparentblocknumber;
             best_reserved = reserved;
@@ -4754,17 +5893,55 @@ phase_probe_restart:
             best_probe_summary = probe_summary;
             if (probe_is_local_retry
                 && (proven_return || local_chain_proven)) {
-              goto phase_probe_complete;
+              stop_after_trial = true;
             }
           }
         }
+phase_probe_trial_complete:
+        probes += trial_charge;
+        progress->shallow_done = false;
+        progress->backfill = backfill + 1;
+        if (stop_after_trial) {
+          goto phase_probe_complete;
+        }
       }
+      progress->next_index = j + 1;
+      progress->backfill = 0;
     }
+    progress->pass = pass + 1;
+    progress->next_index = 0;
   }
 
 phase_probe_complete:
+  progress->selection_complete = true;
+  if (gif_reassembly_checkpoint_requested()) {
+    goto phase_probe_save;
+  }
   if (best_choice >= 0) {
-    if (!best_probe_summary.validates
+    bool confirmed_run = progress->confirmed_run;
+    // A shallow choice may end before another decoded row. Establish a
+    // bounded cold-decoded witness before asking adoption to retain it.
+    if (!progress->run_probe_done
+        && best_return_blocks == 0 && !best_probe_summary.validates
+        && best_probe_summary.score.last_good_row_pos <= oldlength) {
+      GIFValidationSummary run_summary = {0};
+      uint32_t run_blocks = 0;
+      bool confirmed = gif_reassembly_probe_phase_run(
+          candidate, oldlength, state, best_choice, phase_offset,
+          phase_threshold, &run_summary, &run_blocks);
+      if (gif_reassembly_checkpoint_requested()) {
+        goto phase_probe_save;
+      }
+      if (confirmed && gif_reassembly_compare_probe_summary(
+                           &run_summary, &best_probe_summary) > 0) {
+        best_probe_summary = run_summary;
+        best_chain_blocks = run_blocks;
+        confirmed_run = true;
+      }
+    }
+    progress->run_probe_done = true;
+    progress->confirmed_run = confirmed_run;
+    if (!progress->final_probe_done && !confirmed_run && !best_probe_summary.validates
         && (best_chain_blocks > 1
             || best_return_blocks
                    == GIF_REASSEMBLY_RETURN_CONFIRM_BLOCKS)) {
@@ -4775,18 +5952,73 @@ phase_probe_complete:
       uint32_t extended_return_blocks = 0;
       int64_t extended_return_start = -1;
 
-      // Only the selected candidate receives a deeper return-path probe, and
-      // it is retained only when it produces additional structural evidence.
-      // This avoids making every candidate pay the larger validation cost.
-      if (best_actualblocknumber >= 0
-          && gif_reassembly_probe_nonlocal_return(
+      bool extended_ok = false;
+      if (best_return_blocks > 0) {
+        GIFReturnRefinementStatus status = GIF_RETURN_PROVEN;
+        if (!gif_phase_run_matches(candidate, &best_probe_summary.run_proof)) {
+          status = gif_reassembly_refine_return(candidate, oldlength, state,
+              best_choice, best_chain_blocks, best_return_start,
+              &extended_summary, &extended_return_blocks);
+          if (status == GIF_RETURN_PROVEN) {
+            best_probe_summary = extended_summary;
+            best_return_blocks = extended_return_blocks;
+          }
+        }
+        if (status == GIF_RETURN_CANCELLED) {
+          goto phase_probe_save;
+        }
+        if (status == GIF_RETURN_RESOURCE_REFUSED) {
+          resource_refused = true;
+          goto phase_probe_save;
+        }
+        if (status != GIF_RETURN_PROVEN) {
+          // Do not restore a shorter positive model after terminal rejection.
+          best_choice = -1;
+          best_chain_blocks = UINT32_MAX;
+          best_return_blocks = 0;
+          best_return_start = -1;
+          best_local_chain_proven = best_local_chain_progress = false;
+          best_overlaps_return_window = false;
+          memset(&best_probe_summary, 0, sizeof(best_probe_summary));
+          progress->selection_complete = false;
+          goto phase_probe_no_choice;
+        }
+      }
+      else {
+        extended_ok = best_actualblocknumber >= 0
+            && gif_reassembly_probe_nonlocal_return(
                  0, candidate, oldlength, state, best_actualblocknumber,
                  previous_apparentblocknumber,
                  GIF_REASSEMBLY_GAP_SCAN_WINDOW, true,
                  strict_phase_proof,
                  GIF_REASSEMBLY_DEEP_RETURN_CONFIRM_BLOCKS,
                  &extended_summary, &extended_chain_blocks,
-                 &extended_return_blocks, &extended_return_start)
+                 &extended_return_blocks, &extended_return_start);
+      }
+      if (gif_reassembly_checkpoint_requested()) {
+        goto phase_probe_save;
+      }
+      if (extended_ok && extended_return_blocks > 0
+          && !extended_summary.validates) {
+        GIFValidationSummary confirmed = {0};
+        uint32_t confirmed_return = 0;
+        GIFReturnRefinementStatus status = gif_reassembly_refine_return(
+            candidate, oldlength, state, best_choice, extended_chain_blocks,
+            extended_return_start, &confirmed, &confirmed_return);
+        if (status == GIF_RETURN_CANCELLED) {
+          goto phase_probe_save;
+        }
+        if (status == GIF_RETURN_RESOURCE_REFUSED) {
+          resource_refused = true;
+          goto phase_probe_save;
+        }
+        extended_ok = status == GIF_RETURN_PROVEN;
+        if (extended_ok) {
+          extended_summary = confirmed;
+          extended_return_blocks = confirmed_return;
+        }
+      }
+      if (extended_ok
           && gif_reassembly_compare_probe_summary(&extended_summary,
                                                   &best_probe_summary) > 0
           && extended_return_blocks > best_return_blocks) {
@@ -4796,6 +6028,12 @@ phase_probe_complete:
         best_return_start = extended_return_start;
       }
     }
+    progress->final_probe_done = true;
+    if (gif_reassembly_checkpoint_requested()) {
+      goto phase_probe_save;
+    }
+    progress->active = false;
+    progress->selected = true;
 
     if (best_return_blocks > 0 && best_return_start >= 0) {
       uint32_t committed_return_blocks = best_return_blocks;
@@ -4808,10 +6046,9 @@ phase_probe_complete:
           && committed_return_blocks > GIF_REASSEMBLY_RETURN_CONFIRM_BLOCKS) {
         committed_return_blocks = GIF_REASSEMBLY_RETURN_CONFIRM_BLOCKS;
       }
-      gif_reassembly_set_return_start(state, best_return_start,
-                                      defer_return);
-      gif_reassembly_set_return_proof(state, best_chain_blocks,
-                                      committed_return_blocks);
+      gif_search_set_return(candidate, state, best_return_start, defer_return,
+                            best_chain_blocks, committed_return_blocks,
+                            &best_probe_summary);
       gif_reassembly_store_state(candidate, state);
     }
     else if (best_chain_blocks > 1 && apparent_blocks > 0) {
@@ -4821,8 +6058,8 @@ phase_probe_complete:
       // The phase probe validated this contiguous chain as a unit. Preserve
       // that exact proof so semantic plateaus can be committed one block at a
       // time, then resume ordinary selection immediately after the chain.
-      gif_reassembly_set_return_start(state, after_chain, true);
-      gif_reassembly_set_return_proof(state, best_chain_blocks, 0);
+      gif_search_set_return(candidate, state, after_chain, true,
+                            best_chain_blocks, 0, &best_probe_summary);
       gif_reassembly_store_state(candidate, state);
     }
     if (resume_after_out) {
@@ -4845,9 +6082,10 @@ phase_probe_complete:
               (unsigned)best_chain_blocks, (unsigned)best_return_blocks,
               best_return_start);
     }
-    return best_choice;
+    goto phase_probe_save;
   }
 
+phase_probe_no_choice:
   if (classified_anchor_pass) {
     classified_anchor_pass = false;
     goto phase_probe_restart;
@@ -4866,6 +6104,8 @@ phase_probe_complete:
 
   state->reassembly_phase_scan_exhausted = true;
   state->reassembly_phase_scan_exhausted_length = oldlength;
+  progress->active = false;
+  progress->selected = false;
   gif_reassembly_store_state(candidate, state);
   if (gif_reassembly_debug_candidate(candidate)) {
     fprintf(stderr,
@@ -4877,6 +6117,40 @@ phase_probe_complete:
             phase_offset, phase_threshold, oldlength);
   }
   return -1;
+
+phase_probe_restart:
+  probes = 0;
+  progress->pass = 0;
+  progress->next_index = 0;
+  progress->backfill = 0;
+  progress->selection_complete = false;
+  progress->run_probe_done = false;
+  progress->confirmed_run = false;
+  progress->final_probe_done = false;
+  goto phase_probe_resume;
+
+phase_probe_save:
+  progress->probes = probes;
+  progress->backfill_mode = backfill_mode;
+  progress->deep_return_mode = deep_return_mode;
+  progress->classified_anchor_pass = classified_anchor_pass;
+  progress->best_choice = best_choice;
+  progress->best_actual = best_choice >= 0
+      ? filemirror_actual_blocknumber(scalpel_state.filemirror, best_choice) : -1;
+  progress->best_reserved = best_reserved;
+  progress->best_confidence = best_confidence;
+  progress->best_chain_blocks = best_chain_blocks;
+  progress->best_return_blocks = best_return_blocks;
+  progress->best_return_start = best_return_start;
+  progress->best_local_chain_proven = best_local_chain_proven;
+  progress->best_local_chain_progress = best_local_chain_progress;
+  progress->best_overlaps_return_window = best_overlaps_return_window;
+  progress->best_probe_summary = best_probe_summary;
+  gif_reassembly_store_state(candidate, state);
+  if (resource_refused) {
+    return GIF_PHASE_REFINEMENT_RETRY;
+  }
+  return progress->active ? -1 : best_choice;
 }
 
 static inline int64_t gif_reassembly_completion_probe_choice(
@@ -4889,6 +6163,7 @@ static inline int64_t gif_reassembly_completion_probe_choice(
   uint64_t oldlength;
   uint32_t probes = 0;
   bool wrap_prefix_first = false;
+  GIFSearchProgress *progress;
 
   if (resume_after_out) {
     *resume_after_out = -1;
@@ -4899,7 +6174,24 @@ static inline int64_t gif_reassembly_completion_probe_choice(
     return -1;
   }
 
+  if (gif_reassembly_checkpoint_requested()) {
+    return -1;
+  }
+  if (!gif_reassembly_append_slot(candidate, slot)) {
+    return -1;
+  }
   oldlength = blockvector_get_data_length(candidate->b);
+  progress = &state->completion_progress;
+  if (progress->bound && !gif_search_normalize(candidate, state, progress)) {
+    state->reassembly_completion_probe_exhausted = false;
+    state->reassembly_completion_probe_exhausted_length = 0;
+  }
+  if (progress->active) {
+    scan_start = progress->scan_start;
+    scan_count = progress->scan_count;
+    previous_apparentblocknumber = progress->previous;
+    probes = progress->probes;
+  }
   if (gif_reassembly_committed_actual_gap_count(candidate, oldlength)
       < GIF_REASSEMBLY_PHASE_MIN_PRIOR_GAPS) {
     return -1;
@@ -4934,7 +6226,23 @@ static inline int64_t gif_reassembly_completion_probe_choice(
       local_forward_cutoff < apparent_blocks
       && scan_start > local_forward_cutoff;
 
-  for (int pass = 0; pass < (wrap_prefix_first ? 2 : 1); pass++) {
+  if (!progress->active) {
+    gif_search_begin(candidate, progress);
+    progress->scan_start = scan_start;
+    progress->scan_count = toconsider;
+    progress->previous = previous_apparentblocknumber;
+  }
+  if (progress->selected) {
+    if (resume_after_out) {
+      *resume_after_out = (progress->best_choice + 1) % apparent_blocks;
+    }
+    progress->active = false;
+    gif_reassembly_store_state(candidate, state);
+    return progress->best_choice;
+  }
+
+  for (uint32_t pass = progress->pass;
+       pass < (wrap_prefix_first ? 2U : 1U); pass++) {
     int64_t pass_start = scan_start;
     int64_t pass_count = toconsider;
 
@@ -4952,7 +6260,7 @@ static inline int64_t gif_reassembly_completion_probe_choice(
       }
     }
 
-    for (int64_t j = 0; j < pass_count; j++) {
+    for (int64_t j = progress->next_index; j < pass_count; j++) {
       int64_t apparentblocknumber = (pass_start + j) % apparent_blocks;
       int64_t actualblocknumber;
       GIFValidationSummary probe_summary = {0};
@@ -4963,6 +6271,7 @@ static inline int64_t gif_reassembly_completion_probe_choice(
       }
 
       if (probes >= GIF_REASSEMBLY_COMPLETION_PROBE_SCAN_LIMIT) {
+        progress->active = false;
         state->reassembly_completion_probe_exhausted = true;
         state->reassembly_completion_probe_exhausted_length = oldlength;
         gif_reassembly_store_state(candidate, state);
@@ -4978,6 +6287,7 @@ static inline int64_t gif_reassembly_completion_probe_choice(
         return -1;
       }
 
+      progress->next_index = j + 1;
       if (previous_apparentblocknumber >= 0
           && apparentblocknumber > previous_apparentblocknumber
           && apparentblocknumber <= local_forward_cutoff) {
@@ -4999,14 +6309,25 @@ static inline int64_t gif_reassembly_completion_probe_choice(
         continue;
       }
 
-      probes++;
-      if (!gif_reassembly_probe_nonlocal_potential(
+      bool probe_ok = gif_reassembly_probe_nonlocal_potential(
               0, candidate, oldlength, state, actualblocknumber,
-              previous_apparentblocknumber, &probe_summary)) {
+              previous_apparentblocknumber, &probe_summary);
+      if (gif_reassembly_checkpoint_requested()) {
+        progress->next_index = j;
+        gif_reassembly_store_state(candidate, state);
+        return -1;
+      }
+      progress->probes = ++probes;
+      if (!probe_ok) {
         continue;
       }
 
       if (probe_summary.validates) {
+        progress->active = false;
+        progress->selected = true;
+        progress->best_choice = apparentblocknumber;
+        progress->best_actual = actualblocknumber;
+        progress->best_probe_summary = probe_summary;
         if (resume_after_out) {
           *resume_after_out = (apparentblocknumber + 1) % apparent_blocks;
         }
@@ -5027,8 +6348,11 @@ static inline int64_t gif_reassembly_completion_probe_choice(
         return apparentblocknumber;
       }
     }
+    progress->pass = pass + 1;
+    progress->next_index = 0;
   }
 
+  progress->active = false;
   state->reassembly_completion_probe_exhausted = true;
   state->reassembly_completion_probe_exhausted_length = oldlength;
   gif_reassembly_store_state(candidate, state);
@@ -5171,6 +6495,17 @@ static inline void gif_reassembly_prepare_for_extension(CarveInfo *candidate) {
              >= blockvector_get_data_length(candidate->b)) {
     resume_current_slot = false;
     candidate->no_initial_block_extension = false;
+  }
+  if ((gif_state.phase_progress.active
+       && gif_search_normalize(candidate, &gif_state, &gif_state.phase_progress))
+      || (gif_state.completion_progress.active
+          && gif_search_normalize(candidate, &gif_state, &gif_state.completion_progress))) {
+    if (!active_scan_slot) {
+      resize_blockvector(candidate->b, blockvector_get_num_blocks(candidate->b) + 1);
+    }
+    candidate->no_initial_block_extension = false;
+    gif_reassembly_store_state(candidate, &gif_state);
+    return;
   }
   if (gif_state.reassembly_scan_cursor_valid
       && gif_state.reassembly_scan_cursor >= 0) {
@@ -5405,8 +6740,14 @@ static inline void gif_reassembly_prepare_for_extension(CarveInfo *candidate) {
   }
 }
 
+static inline int64_t gif_reassembly_get_block_choice_with_origin(
+    CarveInfo *candidate, GIFCarveState *runtime_state, bool *from_backscan);
 static inline int64_t gif_reassembly_get_block_choice(
-    CarveInfo *candidate, GIFCarveState *runtime_state) {
+    CarveInfo *candidate, GIFCarveState *runtime_state);
+
+// Report the selection path separately from persistent search progress.
+static inline int64_t gif_reassembly_get_block_choice_with_origin(
+    CarveInfo *candidate, GIFCarveState *runtime_state, bool *from_backscan) {
   int64_t reserved;
   int64_t block_choice = -1;
   int64_t actualblocknumber;
@@ -5433,6 +6774,7 @@ static inline int64_t gif_reassembly_get_block_choice(
   uint64_t evaluated;
   uint64_t immediate_evaluated = 0;
   bool viable = false;
+  bool append_query = false;
   bool scan_consecutive = false;
   bool have_committed_local_gap = false;
   bool local_forward_phase = false;
@@ -5456,6 +6798,9 @@ static inline int64_t gif_reassembly_get_block_choice(
   clock_gettime(CLOCK_MONOTONIC, &BLK_starttime);
 #endif
 
+  if (from_backscan) {
+    *from_backscan = false;
+  }
   count = filemirror_apparent_blocks(scalpel_state.filemirror);
   if (scalpel_state.blocksize > 0) {
     committed_blocks =
@@ -5466,7 +6811,11 @@ static inline int64_t gif_reassembly_get_block_choice(
   prestart_gap_start = gif_reassembly_prestart_gap_start(candidate);
   start_apparentblocknumber = gif_reassembly_anchor_apparent_block(candidate);
   slot = blockvector_get_num_blocks(candidate->b) - 1;
+  append_query = gif_reassembly_append_slot(candidate, slot);
   gif_reassembly_load_state_raw(candidate, &gif_state);
+  if (gif_reassembly_checkpoint_requested()) {
+    goto done;
+  }
   if (gif_reassembly_debug_candidate(candidate)) {
     int64_t dbg0 = blockvector_get_num_blocks(candidate->b) > 0
                        ? blockvector_get_actual_blocknumber(candidate->b, 0)
@@ -5495,7 +6844,7 @@ static inline int64_t gif_reassembly_get_block_choice(
                 ? gif_state.reassembly_return_actual
                 : -1);
   }
-  if (gif_state.reassembly_return_pending) {
+  if (append_query && gif_state.reassembly_return_pending) {
     /* A deferred return means we are walking a displaced island and must
        either continue that island locally or go back to the recorded return
        window. Older pre-start/local-gap heuristics must not steal this slot
@@ -5512,6 +6861,36 @@ static inline int64_t gif_reassembly_get_block_choice(
   if (blockvector_get_num_blocks(candidate->b) >= 3) {
     previous_previous_apparentblocknumber =
         blockvector_get_apparent_blocknumber(candidate->b, slot - 2);
+  }
+  if (gif_state.phase_progress.active
+      && gif_search_normalize(candidate, &gif_state, &gif_state.phase_progress)) {
+    block_choice = gif_reassembly_phase_probe_choice(
+        candidate, slot, gif_state.phase_progress.scan_start,
+        gif_state.phase_progress.scan_count, gif_state.phase_progress.previous,
+        &gif_state, &anchor_resume_start,
+        gif_state.phase_progress.include_local_forward);
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+      goto done;
+    }
+    if (block_choice >= 0 || gif_reassembly_checkpoint_requested()) {
+      if (anchor_resume_start >= 0) {
+        candidate->block_choice_start = anchor_resume_start;
+      }
+      goto done;
+    }
+  }
+  if (gif_state.completion_progress.active
+      && gif_search_normalize(candidate, &gif_state, &gif_state.completion_progress)) {
+    block_choice = gif_reassembly_completion_probe_choice(
+        candidate, slot, gif_state.completion_progress.scan_start,
+        gif_state.completion_progress.scan_count, gif_state.completion_progress.previous,
+        &gif_state, &anchor_resume_start);
+    if (block_choice >= 0 || gif_reassembly_checkpoint_requested()) {
+      if (anchor_resume_start >= 0) {
+        candidate->block_choice_start = anchor_resume_start;
+      }
+      goto done;
+    }
   }
   if (previous_apparentblocknumber >= 0 && count > 0) {
     immediate_next = previous_apparentblocknumber + 1;
@@ -5555,7 +6934,7 @@ static inline int64_t gif_reassembly_get_block_choice(
     }
   }
 
-  if (gif_state.reassembly_return_pending
+  if (append_query && gif_state.reassembly_return_pending
       && gif_state.reassembly_return_deferred
       && gif_state.reassembly_return_start >= 0
       && immediate_next >= 0
@@ -5569,7 +6948,7 @@ static inline int64_t gif_reassembly_get_block_choice(
 
   if (local_gap_start < 0
       && prestart_gap_start < 0
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && committed_blocks <= 2
       && immediate_next >= 0
@@ -5608,6 +6987,10 @@ static inline int64_t gif_reassembly_get_block_choice(
     for (block_choice = seed_scan_start;
          block_choice < scan_end;
          ++block_choice) {
+      if (gif_reassembly_checkpoint_requested()) {
+        block_choice = -1;
+        goto done;
+      }
       if (apparent_block_in_blockvector(candidate->b, block_choice)) {
         continue;
       }
@@ -5635,7 +7018,8 @@ static inline int64_t gif_reassembly_get_block_choice(
       candidate->block_choice_start =
           (block_choice + 1) % filemirror_apparent_blocks(scalpel_state.filemirror);
       blockvector_remove_choice(candidate->b, slot, block_choice);
-      return block_choice;
+      choice_removed = true;
+      goto done;
     }
   }
 
@@ -5643,7 +7027,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && committed_blocks > 1
       && (local_gap_start >= 0 || immediate_path_is_known_gap)
       && previous_apparentblocknumber >= 0
-      && !gif_state.reassembly_return_pending
+      && !(append_query && gif_state.reassembly_return_pending)
       && gif_reassembly_committed_actual_gap_count(
              candidate, blockvector_get_data_length(candidate->b))
              >= GIF_REASSEMBLY_PHASE_MIN_PRIOR_GAPS) {
@@ -5654,6 +7038,12 @@ static inline int64_t gif_reassembly_get_block_choice(
     block_choice = gif_reassembly_phase_probe_choice(
         candidate, slot, immediate_next, count,
         previous_apparentblocknumber, &gif_state, &anchor_resume_start, true);
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+      goto done;
+    }
+    if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+      goto done;
+    }
     if (block_choice >= 0) {
       if (anchor_resume_start >= 0) {
         candidate->block_choice_start = anchor_resume_start;
@@ -5670,7 +7060,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && !have_committed_local_gap
       && local_gap_start < 0
       && prestart_gap_start < 0
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && !apparent_block_in_blockvector(candidate->b, immediate_next)) {
     block_choice =
@@ -5704,7 +7094,8 @@ static inline int64_t gif_reassembly_get_block_choice(
         candidate->block_choice_start =
             (block_choice + 1) % filemirror_apparent_blocks(scalpel_state.filemirror);
         blockvector_remove_choice(candidate->b, slot, block_choice);
-        return block_choice;
+        choice_removed = true;
+        goto done;
       }
 
       blockvector_remove_choice(candidate->b, slot, block_choice);
@@ -5716,7 +7107,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && immediate_next >= 0
       && immediate_next < count
       && committed_blocks > 1
-      && !gif_state.reassembly_return_pending
+      && !(append_query && gif_state.reassembly_return_pending)
       && !immediate_path_is_known_gap
       && !apparent_block_in_blockvector(candidate->b, immediate_next)
       && gif_reassembly_get_phase_hint(candidate, &gif_state,
@@ -5730,6 +7121,12 @@ static inline int64_t gif_reassembly_get_block_choice(
     block_choice = gif_reassembly_phase_probe_choice(
         candidate, slot, immediate_next, count,
         previous_apparentblocknumber, &gif_state, &anchor_resume_start, true);
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+      goto done;
+    }
+    if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+      goto done;
+    }
     if (block_choice >= 0) {
       if (anchor_resume_start >= 0) {
         candidate->block_choice_start = anchor_resume_start;
@@ -5748,7 +7145,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && candidate->block_choice_start == prestart_gap_start;
 
   if (previous_apparentblocknumber >= 0
-      && gif_state.reassembly_return_pending
+      && (append_query && gif_state.reassembly_return_pending)
       && gif_state.reassembly_return_deferred
       && gif_state.reassembly_return_start >= 0
       && local_gap_start < 0
@@ -5767,7 +7164,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && !prestart_scan_active
       && prestart_gap_start >= 0
       && start_apparentblocknumber > prestart_gap_start
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && candidate->block_choice_start
              >= previous_apparentblocknumber + 1
@@ -5789,7 +7186,7 @@ static inline int64_t gif_reassembly_get_block_choice(
   if (previous_apparentblocknumber >= 0
       && local_gap_start < 0
       && !prestart_scan_active
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && candidate->block_choice_start
              >= previous_apparentblocknumber + 1
@@ -5821,6 +7218,12 @@ static inline int64_t gif_reassembly_get_block_choice(
           candidate, slot, candidate->block_choice_start, full_scan_count,
           previous_apparentblocknumber, &gif_state, &anchor_resume_start,
           false);
+      if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+        goto done;
+      }
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
       if (block_choice >= 0) {
         if (anchor_resume_start >= 0) {
           candidate->block_choice_start = anchor_resume_start;
@@ -5836,6 +7239,9 @@ static inline int64_t gif_reassembly_get_block_choice(
       block_choice = gif_reassembly_completion_probe_choice(
           candidate, slot, candidate->block_choice_start, full_scan_count,
           previous_apparentblocknumber, &gif_state, &anchor_resume_start);
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
       if (block_choice >= 0) {
         if (anchor_resume_start >= 0) {
           candidate->block_choice_start = anchor_resume_start;
@@ -5861,7 +7267,13 @@ static inline int64_t gif_reassembly_get_block_choice(
             prestart_scan_active, candidate->block_choice_start)) {
       block_choice = gif_reassembly_actual_backscan_choice(
           candidate, slot, previous_actualblocknumber, &gif_state);
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
       if (block_choice >= 0) {
+        if (from_backscan) {
+          *from_backscan = true;
+        }
         blockvector_remove_choice(candidate->b, slot, block_choice);
         choice_removed = true;
         goto done;
@@ -5894,7 +7306,7 @@ static inline int64_t gif_reassembly_get_block_choice(
   if (previous_apparentblocknumber >= 0
       && local_gap_start < 0
       && !prestart_scan_active
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && candidate->block_choice_start >= previous_apparentblocknumber + 1
       && candidate->block_choice_start
@@ -5932,7 +7344,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       prestart_phase = true;
     }
   }
-  else if (gif_state.reassembly_return_pending
+  else if (append_query && gif_state.reassembly_return_pending
            && gif_state.reassembly_return_start >= 0
            && gif_reassembly_choice_in_return_window(
                   &gif_state, candidate->block_choice_start)) {
@@ -5970,7 +7382,7 @@ static inline int64_t gif_reassembly_get_block_choice(
       && !local_forward_phase
       && !prestart_phase
       && !return_window_phase
-      && (!gif_state.reassembly_return_pending
+      && (!(append_query && gif_state.reassembly_return_pending)
           || gif_state.reassembly_return_deferred)
       && candidate->block_choice_start >= 0
       && candidate->block_choice_start <= previous_apparentblocknumber) {
@@ -5978,6 +7390,12 @@ static inline int64_t gif_reassembly_get_block_choice(
     block_choice = gif_reassembly_phase_probe_choice(
         candidate, slot, candidate->block_choice_start, full_scan_count,
         previous_apparentblocknumber, &gif_state, &anchor_resume_start, false);
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+      goto done;
+    }
+    if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+      goto done;
+    }
     if (block_choice >= 0) {
       if (anchor_resume_start >= 0) {
         candidate->block_choice_start = anchor_resume_start;
@@ -5997,6 +7415,10 @@ restart_scan:
   scan_contiguous_confidence = BLOCK_CONFIDENCE_INVALID;
 
   while (count > 0) {
+    if (gif_reassembly_checkpoint_requested()) {
+      block_choice = -1;
+      goto done;
+    }
     block_choice = blockvector_get_choice(
         candidate->b, blockvector_get_num_blocks(candidate->b) - 1,
         candidate->block_choice_start, count, &evaluated);
@@ -6135,7 +7557,7 @@ restart_scan:
   if (block_choice == -1
       && local_forward_phase
       && previous_apparentblocknumber >= 0) {
-    if (gif_state.reassembly_return_pending
+    if (append_query && gif_state.reassembly_return_pending
         && gif_state.reassembly_return_deferred
         && gif_state.reassembly_return_start >= 0) {
       gif_state.reassembly_return_deferred = false;
@@ -6179,6 +7601,12 @@ restart_scan:
           candidate, slot, local_forward_end, full_scan_count,
           previous_apparentblocknumber, &gif_state, &anchor_resume_start,
           false);
+      if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+        goto done;
+      }
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
     }
 
     if (block_choice < 0) {
@@ -6186,6 +7614,9 @@ restart_scan:
       block_choice = gif_reassembly_completion_probe_choice(
           candidate, slot, local_forward_end, full_scan_count,
           previous_apparentblocknumber, &gif_state, &anchor_resume_start);
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
     }
 
     if (gif_reassembly_actual_backscan_should_yield_to_anchor(
@@ -6203,6 +7634,12 @@ restart_scan:
             prestart_scan_active, candidate->block_choice_start)) {
       block_choice = gif_reassembly_actual_backscan_choice(
           candidate, slot, previous_actualblocknumber, &gif_state);
+      if (block_choice < 0 && gif_reassembly_checkpoint_requested()) {
+        goto done;
+      }
+      if (block_choice >= 0 && from_backscan) {
+        *from_backscan = true;
+      }
     }
 
     if (block_choice < 0) {
@@ -6244,6 +7681,24 @@ restart_scan:
   }
 
   if (block_choice == -1 && return_window_phase) {
+    if (gif_reassembly_checkpoint_requested()) {
+      goto done;
+    }
+    // Exhausting one proposed return does not exhaust the current prefix.
+    // Retain its separately bound decoder proof while trying adjacent blocks.
+    gif_reassembly_clear_return_start(&gif_state);
+    gif_reassembly_store_state(candidate, &gif_state);
+    if (immediate_next >= 0 && immediate_next < full_scan_count) {
+      candidate->block_choice_start = immediate_next;
+      local_forward_end = immediate_next + GIF_REASSEMBLY_GAP_SCAN_WINDOW;
+      if (local_forward_end > full_scan_count) {
+        local_forward_end = full_scan_count;
+      }
+      count = local_forward_end - immediate_next;
+      return_window_phase = false;
+      local_forward_phase = true;
+      goto restart_scan;
+    }
     goto done;
   }
 
@@ -6263,7 +7718,7 @@ done:
             gif_state.reassembly_return_pending ? 1 : 0,
             gif_state.reassembly_return_start);
   }
-  if (block_choice != -1 && !choice_removed) {
+  if (block_choice >= 0 && !choice_removed) {
     blockvector_remove_choice(candidate->b,
                               blockvector_get_num_blocks(candidate->b) - 1,
                               block_choice);
@@ -6290,6 +7745,12 @@ done:
 #endif
 
   return block_choice;
+}
+
+static inline int64_t gif_reassembly_get_block_choice(
+    CarveInfo *candidate, GIFCarveState *runtime_state) {
+  return gif_reassembly_get_block_choice_with_origin(candidate, runtime_state,
+                                                     NULL);
 }
 
 static inline void gif_reassembly_extension_successful(CarveInfo *candidate) {
@@ -6329,6 +7790,14 @@ static inline void gif_reassembly_extension_successful(CarveInfo *candidate) {
     bool returned_to_displacement_source = false;
 
     gif_reassembly_load_state(candidate, &gif_state);
+    // The chosen bytes are now committed. A replaced prefix cannot
+    // retain the old route counts or their decoder witness.
+    if (gif_state.reassembly_return_pending
+        && gif_state.phase_run_proof.valid
+        && !gif_phase_run_matches(candidate, &gif_state.phase_run_proof)) {
+      gif_reassembly_clear_return_start(&gif_state);
+      gif_state.phase_run_proof.valid = false;
+    }
     remaining_chain_blocks =
         gif_reassembly_proven_chain_blocks(&gif_state);
     remaining_return_blocks =
@@ -6363,8 +7832,11 @@ static inline void gif_reassembly_extension_successful(CarveInfo *candidate) {
       remaining_return_blocks--;
 
       if (remaining_return_blocks > 0) {
+        bool keep_return_proof =
+            gif_phase_run_matches(candidate, &gif_state.phase_run_proof);
         gif_reassembly_set_return_start(&gif_state,
                                         current_apparent + 1, false);
+        gif_state.phase_run_proof.valid = keep_return_proof;
         gif_reassembly_set_return_proof(&gif_state, 0,
                                         remaining_return_blocks);
         candidate->block_choice_start = gif_state.reassembly_return_start;
@@ -6651,6 +8123,8 @@ static inline void gif_reassembly_checkpoint_flush(CarveInfo *candidate) {
       && saved_best_reaches_materialized
       && (!preserve_frontier || speculative_best_beyond_materialized);
   bool keep_prestart_plateau = false;
+  bool keep_proven_run = false;
+  uint64_t proven_prefix_length = 0;
   bool saved_scan_cursor_for_original = false;
   uint64_t saved_trusted_plateau_allowance = 0;
   uint32_t saved_checkpoint_plateau_blocks = 0;
@@ -6762,17 +8236,35 @@ static inline void gif_reassembly_checkpoint_flush(CarveInfo *candidate) {
     }
   }
 
+  keep_proven_run = gif_phase_run_matches(candidate, &saved_state.phase_run_proof);
+  if (saved_state.phase_run_proof.valid && !keep_proven_run) {
+    if (!cold_validates && cold_promising && cold_validates_to + 1 < data_length) {
+      proven_prefix_length = gif_phase_run_retained_length(
+          candidate, &saved_state.phase_run_proof);
+      if (proven_prefix_length <= cold_validates_to + 1) {
+        proven_prefix_length = 0;
+      }
+    }
+    if (proven_prefix_length == 0) {
+      saved_state.phase_run_proof.valid = false;
+    }
+    saved_state.reassembly_return_chain_blocks = 0;
+  }
   if (!cold_validates && cold_validates_to + 1 < data_length) {
     keep_prestart_plateau =
         cold_promising
-        && saved_best_validates_to + 1 == data_length
-        && (gif_reassembly_tail_block_in_prestart_window(candidate)
-            || (saved_trusted_plateau_allowance > 0
-                && cold_validates_to + saved_trusted_plateau_allowance
-                       >= data_length - 1));
+        && (keep_proven_run
+            || (saved_best_validates_to + 1 == data_length
+                && (gif_reassembly_tail_block_in_prestart_window(candidate)
+                    || (saved_trusted_plateau_allowance > 0
+                        && cold_validates_to + saved_trusted_plateau_allowance
+                               >= data_length - 1))));
 
     if (!keep_prestart_plateau) {
       keep_len = cold_validates_to + 1;
+      if (keep_len < proven_prefix_length) {
+        keep_len = proven_prefix_length;
+      }
       if (bs > 0 && keep_len < bs) {
         keep_len = bs;
       }
@@ -6839,8 +8331,19 @@ static inline void gif_reassembly_checkpoint_flush(CarveInfo *candidate) {
     gif_reassembly_clear_scan_cursor(&saved_state);
   }
 
+  if (!keep_proven_run
+      && blockvector_get_data_length(candidate->b) != proven_prefix_length) {
+    saved_state.phase_run_proof.valid = false;
+  }
   if (blockvector_get_data_length(candidate->b) == original_length) {
     gif_reassembly_copy_runtime_fields(&cold_state, &saved_state);
+  }
+  else if (proven_prefix_length > 0
+           && blockvector_get_data_length(candidate->b) == proven_prefix_length) {
+    cold_state.phase_run_proof = saved_state.phase_run_proof;
+    gif_reassembly_clear_return_start(&cold_state);
+    gif_reassembly_clear_scan_cursor(&cold_state);
+    candidate->no_initial_block_extension = true;
   }
   else if (saved_state.reassembly_scan_cursor_valid
            && saved_state.reassembly_scan_cursor_length
@@ -6985,10 +8488,23 @@ static inline void gif_reassembly_did_not_validate(
         gif_reassembly_committed_prestart_tail_blocks(candidate, oldlength);
   }
   gif_reassembly_load_state(candidate, &gif_state);
+  // The trial is inflated here; use its pre-trial length, not an
+  // empty-slot test. A matching witness is required when present.
+  bool append_trial = scalpel_state.blocksize > 0
+      && oldlength % (uint64_t)scalpel_state.blocksize == 0
+      && blockvector_get_num_blocks(candidate->b) > 0
+      && blockvector_get_num_blocks(candidate->b) - 1
+             == oldlength / (uint64_t)scalpel_state.blocksize
+      && blockvector_get_data_length(candidate->b) > oldlength;
+  bool route_eligible = append_trial
+      && (!gif_state.phase_run_proof.valid
+          || gif_phase_run_matches(candidate, &gif_state.phase_run_proof));
   has_committed_actual_gap =
       gif_reassembly_committed_actual_gap_count(candidate, oldlength) > 0;
-  proven_chain_blocks = gif_reassembly_proven_chain_blocks(&gif_state);
-  proven_return_blocks = gif_reassembly_proven_return_blocks(&gif_state);
+  proven_chain_blocks = route_eligible
+      ? gif_reassembly_proven_chain_blocks(&gif_state) : 0;
+  proven_return_blocks = route_eligible
+      ? gif_reassembly_proven_return_blocks(&gif_state) : 0;
   gif_reassembly_capture_score_from_state(base_state, &base_score);
   trusted_plateau_blocks = committed_prestart_tail_blocks;
   if (gif_state.reassembly_trusted_plateau_blocks > trusted_plateau_blocks) {
@@ -7020,7 +8536,7 @@ static inline void gif_reassembly_did_not_validate(
              current_apparentblocknumber,
              gif_state.reassembly_phase_hint_offset,
              gif_state.reassembly_phase_hint_threshold);
-  if (gif_state.reassembly_return_pending
+  if (route_eligible && gif_state.reassembly_return_pending
       && (proven_chain_blocks > 0 || proven_return_blocks > 0)) {
     int64_t next_choice = current_apparentblocknumber + 1;
     int64_t apparent_blocks =
@@ -7083,6 +8599,12 @@ static inline void gif_reassembly_did_not_validate(
       || trial_advanced_bytes
       || gif_reassembly_score_advanced(&trial_summary->score, &base_score);
 
+  // A shorter trial must not discard a still-matching cold-decoded witness.
+  if (append_trial && no_best_yet && !current_is_confirmed_path
+      && gif_phase_run_matches(candidate, &gif_state.phase_run_proof)) {
+    current_is_confirmed_path = true;
+  }
+
   if (current_is_confirmed_path) {
     // The bounded phase probe has already validated this displaced block and
     // its return sequence together. Commit each proven block only while the
@@ -7110,7 +8632,7 @@ static inline void gif_reassembly_did_not_validate(
   }
 
   if (current_is_local_forward
-      && gif_state.reassembly_return_pending
+      && (route_eligible && gif_state.reassembly_return_pending)
       && gif_state.reassembly_return_deferred
       && gif_state.reassembly_return_start >= 0
       && !trial_advanced_bytes) {
@@ -7353,7 +8875,7 @@ static inline void gif_reassembly_did_not_validate(
       && current_is_phase_aligned_adjacent
       && trial_preserves_length
       && (trial_advanced_bytes || !has_committed_actual_gap)
-      && !gif_state.reassembly_return_pending
+      && !(route_eligible && gif_state.reassembly_return_pending)
       && gif_reassembly_score_not_regressed(&trial_summary->score,
                                             &base_score)) {
     candidate->best_validates_to =
@@ -7405,6 +8927,57 @@ static inline void gif_reassembly_did_not_validate(
                                       trial_summary, base_state);
     *stop_scanning_out = true;
     return;
+  }
+
+  // A single adjacent block can end before the decoder establishes another
+  // row. Confirm a bounded contiguous run before discarding that local path
+  // in favor of a displaced block with coincidentally compatible LZW state.
+  if (no_best_yet && base_state && trial_state && trial_summary->promising
+      && !trial_advanced_bytes && trial_preserves_length
+      && !(route_eligible && gif_state.reassembly_return_pending)
+      && previous_actualblocknumber >= 0
+      && previous_actualblocknumber < INT64_MAX
+      && current_actualblocknumber == previous_actualblocknumber + 1
+      && previous_apparentblocknumber >= 0
+      && previous_apparentblocknumber < INT64_MAX
+      && current_apparentblocknumber == previous_apparentblocknumber + 1
+      && gif_reassembly_score_not_regressed(&trial_summary->score, &base_score)) {
+    uint32_t phase_offset = 0;
+    uint8_t phase_threshold = 0;
+    uint32_t proven = 0;
+    GIFValidationSummary lookahead = {0};
+    bool confirmed = gif_reassembly_subblock_phase_from_data(
+        (const unsigned char *)blockvector_get_data_pointer(candidate->b),
+        oldlength, &phase_offset, &phase_threshold)
+        && gif_reassembly_probe_phase_run(candidate, oldlength, base_state,
+               current_apparentblocknumber, phase_offset, phase_threshold,
+               &lookahead, &proven);
+    if (gif_reassembly_checkpoint_requested()) {
+      gif_reassembly_interrupt_scan(stop_scanning_out,
+                                    checkpoint_interrupted_out);
+      return;
+    }
+    uint64_t count = filemirror_apparent_blocks(scalpel_state.filemirror);
+    if (confirmed && proven > 1 && lookahead.run_proof.valid
+        && count > 0 && count <= INT64_MAX
+        && (uint64_t)current_apparentblocknumber < count
+        && proven <= count - (uint64_t)current_apparentblocknumber) {
+      int64_t after_run = (int64_t)(((uint64_t)current_apparentblocknumber
+                                    + proven) % count);
+      gif_reassembly_set_return_start(&gif_state, after_run, true);
+      gif_reassembly_set_return_proof(&gif_state, proven, 0);
+      gif_state.phase_run_proof = lookahead.run_proof;
+      gif_reassembly_store_state(candidate, &gif_state);
+      candidate->best_validates_to = gif_reassembly_preserve_committed_best(
+          candidate, trial_summary->validates_to);
+      candidate->newblock = current_actualblocknumber;
+      *best_summary = *trial_summary;
+      *best_state = *trial_state;
+      gif_reassembly_copy_runtime_fields(best_state, &gif_state);
+      *best_state_valid = true;
+      *stop_scanning_out = true;
+      return;
+    }
   }
 
   if (no_best_yet
@@ -8154,8 +9727,10 @@ static inline int64_t gif_reassembly_backtrack(
   int64_t block_choice = -1;
   int64_t rejected_apparent = -1;
   GIFCarveState gif_state = {0};
-  uint32_t trusted_plateau_blocks = 0;
-  int64_t apparent_blocks = 0;
+
+  if (gif_reassembly_checkpoint_requested()) {
+    return GIF_PHASE_REFINEMENT_RETRY;
+  }
 
   if (scalpel_state.write_promising) {
     write_candidate(&candidate, true);
@@ -8175,22 +9750,14 @@ static inline int64_t gif_reassembly_backtrack(
   }
 
   gif_reassembly_load_state(candidate, &gif_state);
-  trusted_plateau_blocks = gif_state.reassembly_trusted_plateau_blocks;
-  if (gif_state.reassembly_checkpoint_plateau_blocks > trusted_plateau_blocks) {
-    trusted_plateau_blocks = gif_state.reassembly_checkpoint_plateau_blocks;
-  }
-  apparent_blocks =
-      (int64_t)filemirror_apparent_blocks(scalpel_state.filemirror);
 
   while (blockvector_get_num_blocks(candidate->b) > 1 && block_choice == -1) {
+    if (gif_reassembly_checkpoint_requested()) {
+      return GIF_PHASE_REFINEMENT_RETRY;
+    }
     int64_t tail_apparent =
         blockvector_get_apparent_blocknumber(
             candidate->b, blockvector_get_num_blocks(candidate->b) - 1);
-    bool plateau_wrap_backtrack =
-        trusted_plateau_blocks > 0
-        && apparent_blocks > 0
-        && gif_state.reassembly_return_start >= 0
-        && tail_apparent >= gif_state.reassembly_return_start;
 
     if (tail_apparent < 0) {
       resize_blockvector(candidate->b,
@@ -8198,19 +9765,19 @@ static inline int64_t gif_reassembly_backtrack(
       continue;
     }
 
+    // A committed-tail replacement cannot use an append route to constrain
+    // its search window. The selector preserves that route for later append.
     candidate->block_choice_start = tail_apparent + 1;
-    if (plateau_wrap_backtrack
-        && candidate->block_choice_start >= apparent_blocks) {
-      candidate->block_choice_start = gif_state.reassembly_return_start;
-    }
     block_choice = gif_reassembly_get_block_choice(candidate, &gif_state);
-    if (plateau_wrap_backtrack
-        && block_choice >= 0
-        && block_choice < gif_state.reassembly_return_start) {
-      block_choice = -1;
+    // Cancellation is not exhaustion: retain this prefix and its search.
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY
+        || (block_choice < 0 && gif_reassembly_checkpoint_requested())) {
+      return GIF_PHASE_REFINEMENT_RETRY;
     }
-
     if (block_choice == -1) {
+      if (gif_reassembly_checkpoint_requested()) {
+        return GIF_PHASE_REFINEMENT_RETRY;
+      }
       resize_blockvector(candidate->b, blockvector_get_num_blocks(candidate->b) - 1);
     }
   }
@@ -8237,15 +9804,8 @@ static inline void gif_reassembly_gallop(
   GIFValidationSummary gallop_summary = {0};
   GIFReassemblyScore gallop_base_score = {0};
 
-  if (*gallop == 0) {
-    *gallop = scalpel_state.gallop_factor;
-  }
-  else {
-    *gallop *= scalpel_state.gallop_factor;
-    if (*gallop > scalpel_state.gallop_limit) {
-      *gallop = scalpel_state.gallop_limit;
-    }
-  }
+  *gallop = scalpel_next_gallop(*gallop, scalpel_state.gallop_factor,
+                              scalpel_state.gallop_limit);
 
   gallop_count = 0;
   pregallop_newblock = candidate->newblock;
@@ -8420,6 +9980,42 @@ static inline void gif_reassembly_gallop(
   (void)uuidc;
 }
 
+static inline void gif_reassembly_retry_interrupted_choice(
+    CarveInfo *candidate, GIFCarveState *state, int64_t block_choice,
+    bool from_backscan);
+
+static inline void gif_reassembly_retry_interrupted_choice(
+    CarveInfo *candidate, GIFCarveState *state, int64_t block_choice,
+    bool from_backscan) {
+  int64_t actual = filemirror_actual_blocknumber(scalpel_state.filemirror,
+                                                 block_choice);
+  // Selection excludes a block before evaluation. Restore only unfinished
+  // work, and never make a newly covered block available again.
+  if (actual >= 0
+      && !filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+    blockvector_add_choice(candidate->b,
+                           blockvector_get_num_blocks(candidate->b) - 1,
+                           block_choice);
+    candidate->block_choice_start = block_choice;
+    gif_reassembly_set_scan_cursor(state, block_choice,
+                                   blockvector_get_data_length(candidate->b));
+    if (from_backscan && state->reassembly_actual_backscan_active) {
+      state->reassembly_actual_backscan_next = actual;
+    }
+    if (state->phase_progress.selected
+        && state->phase_progress.best_choice == block_choice
+        && gif_search_normalize(candidate, state, &state->phase_progress)) {
+      state->phase_progress.active = true;
+    }
+    if (state->completion_progress.selected
+        && state->completion_progress.best_choice == block_choice
+        && gif_search_normalize(candidate, state, &state->completion_progress)) {
+      state->completion_progress.active = true;
+    }
+  }
+  gif_reassembly_store_state(candidate, state);
+}
+
 static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
                                   uuid_string_t uuidp, uuid_string_t uuidc) {
   CarveInfo *candidate = *c;
@@ -8431,15 +10027,13 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
   uint64_t oldlength;
   uint64_t gallop = 0;
   GIFReassemblyScore base_score = {0};
-  GIFCarveState base_state = {0};
-  GIFCarveState trial_state = {0};
-  GIFCarveState best_state = {0};
   GIFValidationSummary trial_summary = {0};
   GIFValidationSummary best_summary = {0};
   GIFReassemblyFollowCache best_follow_cache = {0};
   bool best_state_valid = false;
   bool stop_scanning = false;
   bool checkpoint_interrupted = false;
+  bool choice_from_backscan = false;
   int64_t saved_trial_slot_apparent = -1;
   uint64_t trial_slot_start = 0;
   uint32_t return_gap_descents = 0;
@@ -8455,6 +10049,15 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
     write_candidate(c, false);
     return;
   }
+
+  // Decoder scratch grows with saved search state. Keep per-invocation
+  // copies off worker stacks; each publication still stores its own value.
+  struct {
+    GIFCarveState base;
+    GIFCarveState trial;
+    GIFCarveState best;
+  } *states = calloc(1, sizeof(*states));
+  check_memory_allocation(states, __LINE__, __FILE__, "GIF worker states");
 
   while (1) {
     if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
@@ -8482,26 +10085,33 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
         (blockvector_get_num_blocks(candidate->b) - 1)
         * (uint64_t)scalpel_state.blocksize;
     gif_reassembly_capture_score(candidate, &base_score);
-    gif_reassembly_load_state(candidate, &base_state);
-    memset(&best_state, 0, sizeof(best_state));
+    gif_reassembly_load_state(candidate, &states->base);
+    memset(&states->best, 0, sizeof(states->best));
     memset(&best_summary, 0, sizeof(best_summary));
     memset(&best_follow_cache, 0, sizeof(best_follow_cache));
     best_follow_cache.newblock = -1;
     best_state_valid = false;
     stop_scanning = false;
     checkpoint_interrupted = false;
+    block_choice = -1;
 
     while (! candidate->fastpath
-           && (block_choice = gif_reassembly_get_block_choice(
-                   candidate, &base_state)) >= 0) {
+           && (block_choice = gif_reassembly_get_block_choice_with_origin(
+                   candidate, &states->base, &choice_from_backscan)) >= 0) {
       if (reassembly_check_kill_queue(work, &candidate, uuidp, uuidc)) {
         goto done_do_not_write_candidate;
       }
 
       if (gif_reassembly_checkpoint_requested()) {
+        gif_reassembly_retry_interrupted_choice(candidate, &states->base,
+                                                block_choice,
+                                                choice_from_backscan);
         checkpoint_interrupted = true;
         break;
       }
+
+      int64_t trial_previous_best = candidate->newblock;
+      uint64_t trial_previous_validates_to = candidate->best_validates_to;
 
       if (tick++ % 100000 == 0 && ! scalpel_state.mode_verbose) {
         lock_fprintf(stdout, "%s.%s", BLUE, BLACK);
@@ -8514,8 +10124,8 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
       oldlength = inflate_blockvector_single_block(
           candidate->b, blockvector_get_num_blocks(candidate->b) - 1);
 
-      trial_state = base_state;
-      gif_reassembly_validate_local(candidate, &trial_state, &trial_summary);
+      states->trial = states->base;
+      gif_reassembly_validate_local(candidate, &states->trial, &trial_summary);
       gif_reassembly_clamp_nonvalidated_summary(oldlength, &trial_summary);
       validates = trial_summary.validates;
       validates_to = trial_summary.validates_to;
@@ -8536,8 +10146,18 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
         acceptable_validation_choice =
             gif_reassembly_local_forward_choice(previous_apparentblocknumber,
                                                 block_choice)
-            || gif_reassembly_choice_in_return_window(&base_state,
-                                                      block_choice);
+            || (scalpel_state.blocksize > 0
+                && oldlength % (uint64_t)scalpel_state.blocksize == 0
+                && blockvector_get_num_blocks(candidate->b) > 0
+                && blockvector_get_num_blocks(candidate->b) - 1
+                       == oldlength / (uint64_t)scalpel_state.blocksize
+                && blockvector_get_data_length(candidate->b) > oldlength
+                && (!states->base.phase_run_proof.valid
+                    || (validates_to < blockvector_get_data_length(candidate->b)
+                        && gif_phase_run_matches_length(candidate,
+                            &states->base.phase_run_proof, validates_to + 1)))
+                && gif_reassembly_choice_in_return_window(&states->base,
+                                                          block_choice));
 
         // Weak validation must improve structural evidence and use either a
         // physically local continuation or a confirmed return window. This
@@ -8551,7 +10171,7 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
         }
 
         if (! weak_validation) {
-          gif_reassembly_store_state(candidate, &trial_state);
+          gif_reassembly_store_state(candidate, &states->trial);
           candidate->flavor = VALIDATED;
           blockvector_set_data_length(candidate->b, validates_to + 1);
           resize_blockvector(candidate->b,
@@ -8563,14 +10183,14 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
       }
 
       gif_reassembly_did_not_validate(work->id, candidate, block_choice,
-                                      oldlength, &base_state, &trial_summary,
-                                      &trial_state, &best_summary,
-                                      &best_state, &best_state_valid,
+                                      oldlength, &states->base, &trial_summary,
+                                      &states->trial, &best_summary,
+                                      &states->best, &best_state_valid,
                                       &best_follow_cache,
                                       &stop_scanning,
                                       &checkpoint_interrupted);
 
-      if (! candidate->fastpath) {
+      if (!candidate->fastpath || checkpoint_interrupted) {
         deflate_blockvector_single_block(
             candidate->b, blockvector_get_num_blocks(candidate->b) - 1,
             oldlength);
@@ -8588,6 +10208,14 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
       }
 
       if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+        if (checkpoint_interrupted) {
+          candidate->fastpath = false;
+          candidate->newblock = trial_previous_best;
+          candidate->best_validates_to = trial_previous_validates_to;
+          gif_reassembly_retry_interrupted_choice(candidate, &states->base,
+                                                  block_choice,
+                                                  choice_from_backscan);
+        }
         gif_reassembly_checkpoint_flush(candidate);
         if (reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc)) {
           goto done_do_not_write_candidate;
@@ -8599,13 +10227,16 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
       }
     }
 
-    if (checkpoint_interrupted) {
+    // An interrupted selector can return no choice without running a trial.
+    // Yield before treating that result as exhaustion or draining best choices.
+    if (block_choice == GIF_PHASE_REFINEMENT_RETRY
+        || checkpoint_interrupted || gif_reassembly_checkpoint_requested()) {
       continue;
     }
 
     if (candidate->fastpath) {
       if (best_state_valid) {
-        gif_reassembly_store_state(candidate, &best_state);
+        gif_reassembly_store_state(candidate, &states->best);
       }
       gif_reassembly_gallop(work->id, candidate, &validates_to, &validates,
                             &gallop, &checkpoint_interrupted, uuidp, uuidc);
@@ -8634,7 +10265,7 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
 
       if (best_state_valid
           && candidate->best_validates_to <= best_summary.validates_to) {
-        gif_reassembly_store_state(candidate, &best_state);
+        gif_reassembly_store_state(candidate, &states->best);
       }
       gif_reassembly_extension_successful(candidate);
       return_gap_descents = 0;
@@ -8774,7 +10405,10 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
       }
 
       block_choice = gif_reassembly_backtrack(candidate, uuidp, uuidc);
-      if (block_choice != -1 && blockvector_get_num_blocks(candidate->b) > 1) {
+      if (block_choice == GIF_PHASE_REFINEMENT_RETRY) {
+        continue;
+      }
+      if (block_choice >= 0 && blockvector_get_num_blocks(candidate->b) > 1) {
         uint64_t committed_length = candidate->best_validates_to + 1;
         GIFCarveState backtrack_state = {0};
 
@@ -8802,6 +10436,7 @@ static inline void gif_reassembly(ThreadWork *work, CarveInfo **c,
   }
 
 done_write_candidate:
+  free(states);
   *c = candidate;
   write_candidate(c, false);
   return;
@@ -8810,6 +10445,7 @@ done_do_not_write_candidate:
   // Ownership has either moved to the promising queue or the candidate was
   // destroyed. Do not hand a queue-owned pointer back to the caller.
   *c = NULL;
+  free(states);
 }
 
 // Reset the code table (after a clear code).
@@ -9170,13 +10806,26 @@ static inline uint64_t gif_parse_header(const uint8_t *data, uint64_t length, GI
   return pos;
 }
 
-static inline uint64_t gif_skip_ext(const uint8_t *data, uint64_t length, uint64_t pos) {
-  if (pos >= length) { return 0; }
+// Distinguish a clean truncation from malformed extension framing so a
+// partially available extension does not discard its already parsed prefix.
+static inline uint64_t gif_skip_ext(const uint8_t *data, uint64_t length,
+                                   uint64_t pos, uint64_t *parsed_end,
+                                   bool *incomplete) {
+  if (parsed_end) { *parsed_end = pos; }
+  if (incomplete) { *incomplete = false; }
+  if (pos >= length) {
+    if (incomplete) { *incomplete = pos == length; }
+    return 0;
+  }
   uint8_t label = data[pos++];
   if (label == 0xF9) {
-    if (pos + 6 > length) { return 0; }
-    if (data[pos] != 4) { return 0; }
+    if (pos < length && data[pos] != 4) { return 0; }
+    if (length - pos < 6) {
+      if (incomplete) { *incomplete = true; }
+      return 0;
+    }
     if (data[pos + 5] != 0) { return 0; }
+    if (parsed_end) { *parsed_end = pos + 6; }
     return pos + 6;
   }
   if (label != 0xFF && label != 0xFE && label != 0x01) {
@@ -9184,10 +10833,18 @@ static inline uint64_t gif_skip_ext(const uint8_t *data, uint64_t length, uint64
   }
   while (pos < length) {
     uint8_t sb = data[pos++];
-    if (sb == 0) { return pos; }
-    if (pos + sb > length) { return 0; }
+    if (sb == 0) {
+      if (parsed_end) { *parsed_end = pos; }
+      return pos;
+    }
+    if (sb > length - pos) {
+      if (incomplete) { *incomplete = true; }
+      return 0;
+    }
     pos += sb;
+    if (parsed_end) { *parsed_end = pos; }
   }
+  if (incomplete) { *incomplete = true; }
   return 0;
 }
 
@@ -10035,7 +11692,7 @@ static inline void gif_validate_core(char *data, uint64_t length,
         skip_pos = gif_skip_image_record(data, length, skip_pos);
         skipped++;
       } else if (rec == 0x21) {
-        skip_pos = gif_skip_ext((const uint8_t *)data, length, skip_pos);
+        skip_pos = gif_skip_ext((const uint8_t *)data, length, skip_pos, NULL, NULL);
       } else if (rec == 0x3B) {
         break;
       } else {
@@ -10669,8 +12326,23 @@ static inline void gif_validate_core(char *data, uint64_t length,
     } else if (record_type == 0x21) {
       // EXTENSION
       uint64_t pre_ext_pos = mem.curpos;
-      uint64_t ext_end = gif_skip_ext((const uint8_t *)data, length, mem.curpos);
-      if (ext_end == 0) { mem.errpos = pre_ext_pos; goto done; }
+      uint64_t parsed_end = pre_ext_pos;
+      bool incomplete = false;
+      uint64_t ext_end = gif_skip_ext((const uint8_t *)data, length, mem.curpos,
+                                      &parsed_end, &incomplete);
+      if (ext_end == 0) {
+        if (incomplete) {
+          mem.curpos = length;
+          mem.errpos = (int64_t)length;
+          if (parsed_end > reliable_pos) {
+            reliable_pos = parsed_end;
+          }
+        }
+        else {
+          mem.errpos = pre_ext_pos;
+        }
+        goto done;
+      }
       mem.curpos = ext_end;
       if (ext_end > reliable_pos) {
         reliable_pos = ext_end;
@@ -10679,7 +12351,12 @@ static inline void gif_validate_core(char *data, uint64_t length,
     } else if (record_type == 0x3B) {
       // TRAILER
       GIFV_LOG("terminate");
-      *validates = true;
+      // A metadata-only stream does not establish a recovered image.
+      // Retain its bytes without allowing a coincidental trailer to cover them.
+      *validates = ImageNum > 0;
+      if (!*validates) {
+        *validates_to = mem.curpos - 1;
+      }
 
     } else if (record_type == 0x00) {
       stray_00_count++;

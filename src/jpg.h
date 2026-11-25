@@ -400,6 +400,14 @@ typedef struct JPGForwardScanChoice {
   JpgBoundaryScore boundary;
 } JPGForwardScanChoice;
 
+typedef struct JPGSuffixRollbackProgress {
+  bool active;
+  uint64_t signature;
+  uint64_t next_rollback; // Zero means the interrupted search is not bound yet.
+  uint32_t minimum_prefix_blocks;
+  int64_t tail_actual;
+} JPGSuffixRollbackProgress;
+
 typedef struct JPGForwardScanProgress {
   bool active;
   bool pass_complete;
@@ -419,6 +427,7 @@ typedef struct JPGForwardScanProgress {
   int64_t natural_tail_actual;
   JPGForwardScanChoice best;
   JPGForwardScanChoice before_backward;
+  JPGSuffixRollbackProgress suffix_rollback;
 } JPGForwardScanProgress;
 
 static inline int64_t jpg_reassembly_apparent_lower_bound(int64_t actual);
@@ -431,6 +440,42 @@ static inline bool jpg_forward_source_matches(
 static inline bool jpg_forward_progress_matches(
     CarveInfo *candidate, const JPGForwardScanProgress *progress,
     uint64_t blocks, uint64_t length, uint32_t scan_mode);
+static inline bool jpg_suffix_rollback_signature(
+    CarveInfo *candidate, uint32_t minimum_prefix_blocks,
+    uint64_t saved_num_blocks, uint64_t saved_length, int64_t tail_start,
+    uint64_t *signature);
+static inline bool jpg_reassembly_try_suffix_rollback_tail_with_progress(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    uint32_t minimum_prefix_blocks, uint64_t saved_num_blocks,
+    uint64_t saved_length, int64_t tail_start,
+    JPGSuffixRollbackProgress *progress);
+static inline bool jpg_reassembly_resume_suffix_rollback(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    JPGForwardScanProgress *progress);
+static inline bool jpg_suffix_rollback_pending(
+    const JPGForwardScanProgress *progress);
+static inline bool jpg_reassembly_repeated_run_proposal(
+    CarveInfo *candidate, uint64_t blocks, uint64_t length,
+    uint32_t minimum_prefix, int64_t tail, uint64_t *keep, int64_t *after);
+static inline bool jpg_reassembly_try_repeated_run_tail(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    uint32_t minimum_prefix, uint64_t blocks, uint64_t length, int64_t tail);
+
+static inline bool jpg_tail_failure_requires_rollback(
+    uint64_t failed_validates_to, uint64_t retained_length,
+    bool restart_markers, bool earlier_prefix_error);
+static inline bool jpg_restart_trial_exposes_prefix_error(
+    uint64_t failed_validates_to, uint64_t retained_length,
+    bool restart_markers);
+static inline bool jpg_save_forward_checkpoint(
+    CarveInfo *candidate, const JPGForwardScanProgress *progress);
+static inline void jpg_reassembly_defer_search(
+    CarveInfo *candidate, const JPGForwardScanProgress *progress);
+static inline bool jpg_reassembly_footer_blocks(
+    uint64_t offset, int64_t *first_apparent, int64_t *last_apparent);
+static inline bool jpg_reassembly_next_footer_extent(
+    CarveInfo *candidate, int64_t min_apparent, int64_t max_apparent,
+    int64_t *next_footer_apparent, int64_t *next_footer_first);
 
 // ============================================================================
 // Carve State: Full State for Checkpoint/Restore
@@ -499,6 +544,7 @@ typedef struct JpgSavedRetrySearch JpgSavedRetrySearch;
 typedef struct JpgReassemblyRetrySearch JpgReassemblyRetrySearch;
 typedef struct JpgSavedRetryFrame JpgSavedRetryFrame;
 typedef struct JpgOOOBridgeChoice JpgOOOBridgeChoice;
+typedef struct JPGReassemblyFallback JPGReassemblyFallback;
 
 // Decoder snapshots stay cheap to copy; the stored state owns retry history.
 typedef struct {
@@ -508,6 +554,7 @@ typedef struct {
 
 static _Thread_local JpgReassemblyRetrySearch *jpg_active_retry_search;
 static _Thread_local void *jpg_active_retry_key;
+static _Thread_local JPGReassemblyFallback *jpg_active_fallback;
 
 static inline bool jpg_serialize_carve_state(void **state, FILE *fp,
                                              StateSerialization mode);
@@ -535,9 +582,21 @@ static inline JPGCarveState *jpg_get_decoder_state(void *key);
 static inline void jpg_put_decoder_state(void *key,
                                          const JPGCarveState *decoder);
 static inline void jpg_save_retry_checkpoint(CarveInfo *candidate);
+static inline bool jpg_reassembly_try_repeated_span(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to);
 static inline void jpg_load_retry_checkpoint(CarveInfo *candidate,
-                                             JpgReassemblyRetrySearch *search);
+                                             JpgReassemblyRetrySearch *search,
+                                             JPGReassemblyFallback *fallback);
+static inline void jpg_save_fallback_checkpoint(
+    JpgSavedRetrySearch **saved, const JPGReassemblyFallback *fallback);
+static inline void jpg_load_fallback_checkpoint(
+    const JpgSavedRetrySearch *saved, JPGReassemblyFallback *fallback);
+static inline bool jpg_transfer_fallback_checkpoint(
+    JpgSavedRetrySearch *saved, FILE *fp, StateSerialization mode);
 
+static inline void jpg_reassembly_prepare_retained_seed(JPGCarveState *state,
+                                                        uint64_t length);
 static inline void jpg_reassembly_finish_mapped_tail(CarveInfo *candidate,
                                                      bool *validates,
                                                      uint64_t *validates_to);
@@ -1391,6 +1450,10 @@ _Thread_local static uint32_t jpg_current_blocksize;
 _Thread_local static int32_t jpg_dc_threshold = 2000;   // adaptive DC continuity threshold
 _Thread_local static int32_t jpg_max_observed_dc_diff;  // max |dc_diff| seen in last validation
 _Thread_local static int jpg_allow_partial_decode = 0;
+// Resource failures are not completed negative decoder trials.
+_Thread_local static uint64_t jpg_decoder_resource_epoch;
+// Per-helper decoder contexts below use thread storage so error recovery does
+// not read automatic objects whose values are indeterminate after longjmp.
 
 
 static inline unsigned long jpg_bytes_consumed(j_decompress_ptr cinfo, jpg_mem_source *cd) {
@@ -1459,6 +1522,10 @@ static inline void jpg_handle_error(j_common_ptr cinfo) {
   jpg_mem_source *cd = (jpg_mem_source *)(cinfo->client_data);
   cd->errpos = (long)jpg_bytes_consumed((j_decompress_ptr)cinfo, cd);
   cd->jpeg_error = cinfo->err->msg_code;
+  if (cd->jpeg_error == JERR_OUT_OF_MEMORY) {
+    jpg_decoder_resource_epoch++;
+    longjmp(myerr->setjmp_buffer, 1);
+  }
   if (jpg_allow_partial_decode) {
     int code = cinfo->err->msg_code;
     if (code == 93 || code == 92 || (code >= 61 && code <= 70)) {
@@ -1692,9 +1759,9 @@ static inline uint64_t *jpg_progressive_prior_nonzero_map(
      58, 59, 52, 45, 38, 31, 39, 46,
      53, 60, 61, 54, 47, 55, 62, 63
   };
-  struct jpeg_decompress_struct cinfo;
-  struct jpg_error_mgr jerr;
-  jpg_mem_source cd;
+  static _Thread_local struct jpeg_decompress_struct cinfo;
+  static _Thread_local struct jpg_error_mgr jerr;
+  static _Thread_local jpg_mem_source cd;
   uint64_t * volatile nonzero = NULL;
   volatile bool complete = false;
 
@@ -1712,12 +1779,17 @@ static inline uint64_t *jpg_progressive_prior_nonzero_map(
   cd.EOI[0] = 0xFF;
   cd.EOI[1] = JPEG_EOI;
 
-  jpeg_create_decompress(&cinfo);
+  memset(&cinfo, 0, sizeof(cinfo));
   cinfo.client_data = &cd;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpg_handle_error;
   jerr.pub.output_message = jpg_output_message;
   jerr.pub.trace_level = 0;
+  jpg_allow_partial_decode = 1;
+  if (setjmp(jerr.setjmp_buffer)) {
+    goto prior_map_done;
+  }
+  jpeg_create_decompress(&cinfo);
   cinfo.src = (struct jpeg_source_mgr *)(cinfo.mem->alloc_small)(
       (j_common_ptr)&cinfo, JPOOL_PERMANENT,
       sizeof(struct jpeg_source_mgr));
@@ -1729,10 +1801,6 @@ static inline uint64_t *jpg_progressive_prior_nonzero_map(
   cinfo.src->bytes_in_buffer = 0;
   cinfo.src->next_input_byte = ctx->data;
 
-  jpg_allow_partial_decode = 1;
-  if (setjmp(jerr.setjmp_buffer)) {
-    goto prior_map_done;
-  }
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
     goto prior_map_done;
   }
@@ -2463,11 +2531,18 @@ static inline uint64_t jpg_huffman_validate(JpgValidationContext *ctx,
     jpg_mcu_result.mcus_since_restart = mcus_since_restart;
 
   handle_restart:
+    // Encountering a marker while reading a coefficient leaves this MCU incomplete.
+    // Only a fully decoded interval may consume its following restart marker.
+    if (bs.at_restart) {
+      if (failure) {
+        *failure = JPG_HUFFMAN_FAILURE_RESTART_SEQUENCE;
+      }
+      return last_mcu_start_pos > 0 ? last_mcu_start_pos : bs.byte_pos;
+    }
     // Restart markers separate intervals and are not required after the final MCU.
-    if (bs.at_restart
-        || (restart_interval > 0
-            && mcus_since_restart >= restart_interval
-            && mcu + 1 < total_mcus)) {
+    if (restart_interval > 0
+        && mcus_since_restart >= restart_interval
+        && mcu + 1 < total_mcus) {
       uint64_t rst_pos;
       uint64_t marker_code_pos;
 
@@ -2867,12 +2942,17 @@ static inline void jpg_libjpeg_validate(char *data, uint64_t length, bool *valid
   jpg_cd.EOI[0] = 0xFF;
   jpg_cd.EOI[1] = JPEG_EOI;
 
-  jpeg_create_decompress(&jpg_cinfo);
+  memset(&jpg_cinfo, 0, sizeof(jpg_cinfo));
   jpg_cinfo.client_data = &jpg_cd;
   jpg_cinfo.err = jpeg_std_error(&jpg_jerr.pub);
   jpg_jerr.pub.error_exit = jpg_handle_error;
   jpg_jerr.pub.output_message = jpg_output_message;
   jpg_jerr.pub.trace_level = 0;
+  jpg_allow_partial_decode = 0;
+  if (setjmp(jpg_jerr.setjmp_buffer)) {
+    goto compute_result;
+  }
+  jpeg_create_decompress(&jpg_cinfo);
   jpg_cinfo.src = (struct jpeg_source_mgr *)(jpg_cinfo.mem->alloc_small)((j_common_ptr)&jpg_cinfo, JPOOL_PERMANENT,
                                                                          sizeof(struct jpeg_source_mgr));
   jpg_cinfo.src->init_source = jpg_init_source;
@@ -2883,9 +2963,6 @@ static inline void jpg_libjpeg_validate(char *data, uint64_t length, bool *valid
   jpg_cinfo.src->bytes_in_buffer = 0;
   jpg_cinfo.src->next_input_byte = (unsigned char *)data;
 
-  if (setjmp(jpg_jerr.setjmp_buffer)) {
-    goto compute_result;
-  }
   if (jpeg_read_header(&jpg_cinfo, TRUE) != JPEG_HEADER_OK) {
     goto cleanup;
   }
@@ -2987,10 +3064,12 @@ cleanup:
 static inline uint8_t *jpg_get_scanline(char *data, uint64_t length,
                                          JDIMENSION target_row, JDIMENSION *out_stride) {
   *out_stride = 0;
-  struct jpeg_decompress_struct cinfo;
-  struct jpg_error_mgr jerr;
-  jpg_mem_source cd;
-  uint8_t * volatile result = NULL;  // 'pointer to volatile' pattern for longjmp safety
+  static _Thread_local struct jpeg_decompress_struct cinfo;
+  static _Thread_local struct jpg_error_mgr jerr;
+  static _Thread_local jpg_mem_source cd;
+  uint8_t * volatile result = NULL;
+  uint8_t * volatile skip = NULL;
+  volatile bool complete = false;
 
   memset(&cd, 0, sizeof(cd));
   cd.data = (unsigned char *)data;
@@ -2998,12 +3077,17 @@ static inline uint8_t *jpg_get_scanline(char *data, uint64_t length,
   cd.EOI[0] = 0xFF;
   cd.EOI[1] = JPEG_EOI;
 
-  jpeg_create_decompress(&cinfo);
+  memset(&cinfo, 0, sizeof(cinfo));
   cinfo.client_data = &cd;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpg_handle_error;
   jerr.pub.output_message = jpg_output_message;
   jerr.pub.trace_level = 0;
+  jpg_allow_partial_decode = 1;
+  if (setjmp(jerr.setjmp_buffer)) {
+    goto gs_done;
+  }
+  jpeg_create_decompress(&cinfo);
   cinfo.src = (struct jpeg_source_mgr *)(cinfo.mem->alloc_small)((j_common_ptr)&cinfo, JPOOL_PERMANENT,
                                                                    sizeof(struct jpeg_source_mgr));
   cinfo.src->init_source = jpg_init_source;
@@ -3014,10 +3098,6 @@ static inline uint8_t *jpg_get_scanline(char *data, uint64_t length,
   cinfo.src->bytes_in_buffer = 0;
   cinfo.src->next_input_byte = (unsigned char *)data;
 
-  jpg_allow_partial_decode = 1;
-  if (setjmp(jerr.setjmp_buffer)) {
-    goto gs_done;
-  }
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
     goto gs_done;
   }
@@ -3025,7 +3105,7 @@ static inline uint8_t *jpg_get_scanline(char *data, uint64_t length,
   jpeg_start_decompress(&cinfo);
   {
     JDIMENSION stride = cinfo.output_width * cinfo.output_components;
-    uint8_t *skip = (uint8_t *)malloc(stride);
+    skip = (uint8_t *)malloc(stride);
     *out_stride = stride;
     result = (uint8_t *)malloc(stride);
     check_memory_allocation(skip, __LINE__, __FILE__, "scanline_skip");
@@ -3036,23 +3116,25 @@ static inline uint8_t *jpg_get_scanline(char *data, uint64_t length,
     sp[0] = skip;
     while (cinfo.output_scanline < cinfo.output_height) {
       if (cinfo.output_scanline == target_row) {
-        jpeg_read_scanlines(&cinfo, rp, 1);
+        complete = jpeg_read_scanlines(&cinfo, rp, 1) == 1;
         break;
       }
       // Skip this row
       if (jpeg_read_scanlines(&cinfo, sp, 1) == 0) {
-        free(result);
-        free(skip);
-        result = NULL;
         break;
       }
     }
-    free(skip);
   }
   jpeg_abort_decompress(&cinfo);
 gs_done:
   jpg_allow_partial_decode = 0;
   jpeg_destroy_decompress(&cinfo);
+  free((void *)skip);
+  if (!complete) {
+    free((void *)result);
+    result = NULL;
+    *out_stride = 0;
+  }
   return result;
 }
 
@@ -3079,8 +3161,15 @@ typedef struct {
 
 static _Thread_local JpgBoundaryPreviewCache *jpg_boundary_preview_cache;
 
+// Distinguish interrupted probes from a stop arriving after a finished probe.
+static _Thread_local uint64_t jpg_checkpoint_observed_epoch;
+
 static inline bool jpg_reassembly_checkpoint_requested(void) {
-  return atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire);
+  const bool requested = atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire);
+  if (requested) {
+    jpg_checkpoint_observed_epoch++;
+  }
+  return requested;
 }
 
 static inline void jpg_boundary_preview_cache_invalidate(void) {
@@ -3097,9 +3186,9 @@ static inline uint8_t *jpg_decode_preview_scaled(char *data, uint64_t length,
                                                  bool checkpoint_sensitive,
                                                  JDIMENSION *stride_out,
                                                  JDIMENSION *rows_out) {
-  struct jpeg_decompress_struct cinfo;
-  struct jpg_error_mgr jerr;
-  jpg_mem_source cd;
+  static _Thread_local struct jpeg_decompress_struct cinfo;
+  static _Thread_local struct jpg_error_mgr jerr;
+  static _Thread_local jpg_mem_source cd;
   uint8_t * volatile pixels = NULL;
 
   *stride_out = 0;
@@ -3112,12 +3201,21 @@ static inline uint8_t *jpg_decode_preview_scaled(char *data, uint64_t length,
   cd.EOI[0] = 0xFF;
   cd.EOI[1] = JPEG_EOI;
 
-  jpeg_create_decompress(&cinfo);
+  memset(&cinfo, 0, sizeof(cinfo));
   cinfo.client_data = &cd;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpg_handle_error;
   jerr.pub.output_message = jpg_output_message;
   jerr.pub.trace_level = 0;
+  jpg_allow_partial_decode = 1;
+  if (setjmp(jerr.setjmp_buffer)) {
+    free((void *)pixels);
+    pixels = NULL;
+    *stride_out = 0;
+    *rows_out = 0;
+    goto preview_done;
+  }
+  jpeg_create_decompress(&cinfo);
   cinfo.src = (struct jpeg_source_mgr *)(cinfo.mem->alloc_small)(
       (j_common_ptr)&cinfo, JPOOL_PERMANENT, sizeof(struct jpeg_source_mgr));
   cinfo.src->init_source = jpg_init_source;
@@ -3128,10 +3226,6 @@ static inline uint8_t *jpg_decode_preview_scaled(char *data, uint64_t length,
   cinfo.src->bytes_in_buffer = 0;
   cinfo.src->next_input_byte = (unsigned char *)data;
 
-  jpg_allow_partial_decode = 1;
-  if (setjmp(jerr.setjmp_buffer)) {
-    goto preview_done;
-  }
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
     goto preview_done;
   }
@@ -3186,9 +3280,9 @@ static inline JpgBoundaryScore jpg_decode_boundary_scaled(
     const uint8_t *prefix,
     JDIMENSION prefix_stride,
     JDIMENSION prefix_rows) {
-  struct jpeg_decompress_struct cinfo;
-  struct jpg_error_mgr jerr;
-  jpg_mem_source cd;
+  static _Thread_local struct jpeg_decompress_struct cinfo;
+  static _Thread_local struct jpg_error_mgr jerr;
+  static _Thread_local jpg_mem_source cd;
   volatile JpgBoundaryScore result;
   uint8_t * volatile row_storage = NULL;
   double recent_mad[8] = {0.0};
@@ -3212,12 +3306,18 @@ static inline JpgBoundaryScore jpg_decode_boundary_scaled(
   cd.EOI[0] = 0xFF;
   cd.EOI[1] = JPEG_EOI;
 
-  jpeg_create_decompress(&cinfo);
+  memset(&cinfo, 0, sizeof(cinfo));
   cinfo.client_data = &cd;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpg_handle_error;
   jerr.pub.output_message = jpg_output_message;
   jerr.pub.trace_level = 0;
+  jpg_allow_partial_decode = 1;
+  if (setjmp(jerr.setjmp_buffer)) {
+    result.valid = false;
+    goto boundary_decode_done;
+  }
+  jpeg_create_decompress(&cinfo);
   cinfo.src = (struct jpeg_source_mgr *)(cinfo.mem->alloc_small)(
       (j_common_ptr)&cinfo, JPOOL_PERMANENT, sizeof(struct jpeg_source_mgr));
   cinfo.src->init_source = jpg_init_source;
@@ -3228,11 +3328,6 @@ static inline JpgBoundaryScore jpg_decode_boundary_scaled(
   cinfo.src->bytes_in_buffer = 0;
   cinfo.src->next_input_byte = (unsigned char *)data;
 
-  jpg_allow_partial_decode = 1;
-  if (setjmp(jerr.setjmp_buffer)) {
-    result.valid = false;
-    goto boundary_decode_done;
-  }
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
     goto boundary_decode_done;
   }
@@ -4140,9 +4235,11 @@ static inline void jpg_validate_core(char *data, uint64_t length, bool *validate
       uint64_t lib_validates_to = 0;
       uint64_t validated_zero_run_pos = 0;
 
-      // libjpeg is authoritative for final validation, but a candidate with no
-      // EOI after the trusted prefix cannot be final.
-      if (jpg_range_may_contain_eoi(data, local_state->checkpoint_pos,
+      // A completed checkpoint may end just after EOI. Include both marker
+      // bytes when repeating validation; libjpeg still confirms the file.
+      uint64_t eoi_search_start = local_state->checkpoint_pos > 0
+                                      ? local_state->checkpoint_pos - 1 : 0;
+      if (jpg_range_may_contain_eoi(data, eoi_search_start,
                                     length)) {
         jpg_libjpeg_validate(data, length, &lib_validates,
                              &lib_validates_to, &lib_promising,
@@ -4378,6 +4475,13 @@ static inline void jpg_validate_core(char *data, uint64_t length, bool *validate
     uint64_t huffman_error_pos =
         jpg_huffman_validate(&ctx, NULL, &huff_save,
                              &huffman_failure, NULL);
+    // A complete library decode cannot override a syntax contradiction in a
+    // fully interleaved baseline scan. Continuity and magnitude are only
+    // heuristics; neither may reject a complete file through this gate.
+    const bool entropy_contradiction = lib_validates && huffman_error_pos > 0
+        && jpg_huffman_failure_is_hard(huffman_failure)
+        && !ctx.is_progressive && ctx.precision == 8 && ctx.scan_count == 1
+        && ctx.scan_components == ctx.num_components;
     embedded_evidence = jpg_embedded_exif_evidence(
         (const uint8_t *)data, length);
     trusted_validates_to =
@@ -4408,7 +4512,7 @@ static inline void jpg_validate_core(char *data, uint64_t length, bool *validate
     }
 
     // Record wrongblock info for diagnostic purposes
-    if (huffman_error_pos > 0 && !lib_validates) {
+    if (huffman_error_pos > 0 && (!lib_validates || entropy_contradiction)) {
       huffman_error_pos = jpg_relocate_error_over_zero_run(data, length,
                                                            blocksize,
                                                            ctx.entropy_start,
@@ -4488,8 +4592,13 @@ static inline void jpg_validate_core(char *data, uint64_t length, bool *validate
       goto save_state;
     }
 
-    // Scoring: use continuous ranking, not wrongblock position
-    if (validated_zero_run_pos > 0) {
+    // Preserve a useful prefix, but do not cover a syntactically invalid JPEG.
+    if (entropy_contradiction) {
+      *validates = false;
+      *validates_to = huffman_error_pos - 1;
+      *promising = true;
+    }
+    else if (validated_zero_run_pos > 0) {
       // a zero filesystem block may decode as flat image data, but it must
       // be replaced before this candidate can be considered complete.
       *validates = false;
@@ -5010,6 +5119,16 @@ static inline void jpg_reassembly_prepare_for_extension(CarveInfo *candidate) {
   }
 
   jpg_reassembly_debug_dump("prepare", candidate, -1, 0);
+}
+
+// Prepare only the caller's local snapshot, before any new trial is appended.
+// Historical lengths/frontiers are not byte dependencies and remain unchanged.
+static inline void jpg_reassembly_prepare_retained_seed(JPGCarveState *state,
+                                                        uint64_t length) {
+  if (state && state->huff_checkpoint.valid
+      && state->huff_checkpoint.byte_pos > length) {
+    memset(&state->huff_checkpoint, 0, sizeof(state->huff_checkpoint));
+  }
 }
 
 static inline bool jpg_reassembly_load_saved_state(CarveInfo *candidate,
@@ -7295,15 +7414,8 @@ static inline bool jpg_reassembly_gallop(CarveInfo *candidate,
   int64_t next;
   uint64_t idx;
 
-  if (*gallop == 0) {
-    *gallop = scalpel_state.gallop_factor;
-  }
-  else {
-    *gallop *= scalpel_state.gallop_factor;
-    if (*gallop > scalpel_state.gallop_limit) {
-      *gallop = scalpel_state.gallop_limit;
-    }
-  }
+  *gallop = scalpel_next_gallop(*gallop, scalpel_state.gallop_factor,
+                              scalpel_state.gallop_limit);
 
   gallop_count = 0;
   pregallop_newblock = candidate->newblock;
@@ -7578,7 +7690,7 @@ static inline void jpg_forward_save_progress(
   jpg_forward_save_choice(&progress->before_backward, before_backward);
 }
 
-typedef struct {
+struct JPGReassemblyFallback {
   bool pending;
   uint64_t num_blocks;
   uint64_t length;
@@ -7591,7 +7703,7 @@ typedef struct {
   int64_t *apparent_blocks;
   JPGCarveState prefix_state;
   JPGReassemblyForwardChoice choice;
-} JPGReassemblyFallback;
+};
 
 static inline void jpg_reassembly_clear_fallback(
     JPGReassemblyFallback *fallback) {
@@ -7726,6 +7838,42 @@ static inline void jpg_reassembly_publish_checkpoint_prefix(
   free_blockvector(&partial);
 }
 
+// Capture the source and its search cursor without replacing either of them.
+static inline bool jpg_save_forward_checkpoint(
+    CarveInfo *candidate, const JPGForwardScanProgress *progress) {
+  if (!jpg_forward_source_matches(candidate, progress,
+          blockvector_get_num_blocks(candidate->b),
+          blockvector_get_data_length(candidate->b))) {
+    return false;
+  }
+  JPGCarveState state;
+  (void)jpg_reassembly_load_saved_state(candidate, &state);
+  state.forward_scan_progress = *progress;
+  state.forward_scan_progress.view_blocks =
+      filemirror_apparent_blocks(scalpel_state.filemirror);
+  state.forward_scan_progress.view_signature = jpg_forward_view_signature();
+  jpg_put_decoder_state(candidate->carvehashkey, &state);
+  return true;
+}
+
+// A refused decoder allocation is unfinished work, not a negative result.
+// Return it through the existing queues with its source and alternatives intact.
+static inline void jpg_reassembly_defer_search(
+    CarveInfo *candidate, const JPGForwardScanProgress *progress) {
+  (void)jpg_save_forward_checkpoint(candidate, progress);
+  jpg_save_retry_checkpoint(candidate);
+  candidate->no_initial_block_extension = true;
+  delete_from_reassembly_queue(candidate);
+  struct timespec end;
+  clock_gettime(CLOCK_MONOTONIC, &end);
+  candidate->qposition -= (end.tv_sec - candidate->last_start.tv_sec)
+      * NANOSECONDS_PER_SECOND + (end.tv_nsec - candidate->last_start.tv_nsec);
+  if (scalpel_state.reduce_aggressive_allocation) {
+    deflate_blockvector(candidate->b);
+  }
+  add_to_queue_priority_relaxed(&promising_queue, &candidate, candidate->qposition);
+}
+
 static inline bool jpg_reassembly_time_to_checkpoint(
     int id,
     CarveInfo *candidate,
@@ -7738,20 +7886,10 @@ static inline bool jpg_reassembly_time_to_checkpoint(
   if (!jpg_reassembly_checkpoint_requested()) {
     return false;
   }
-  if (fallback && fallback->pending) {
-    (void)jpg_reassembly_restore_fallback(candidate, fallback, validates,
-                                          validates_to);
-  }
-  if (jpg_forward_source_matches(
-             candidate, forward_progress, blockvector_get_num_blocks(candidate->b),
-             blockvector_get_data_length(candidate->b))) {
-    JPGCarveState state;
-    (void)jpg_reassembly_load_saved_state(candidate, &state);
-    state.forward_scan_progress = *forward_progress;
-    state.forward_scan_progress.view_blocks =
-        filemirror_apparent_blocks(scalpel_state.filemirror);
-    state.forward_scan_progress.view_signature = jpg_forward_view_signature();
-    jpg_put_decoder_state(candidate->carvehashkey, &state);
+  // The fallback is checkpointed separately; do not replace the active search.
+  (void)fallback;
+  (void)validates;
+  if (jpg_save_forward_checkpoint(candidate, forward_progress)) {
     *validates_to = forward_progress->source_length - 1;
   }
   jpg_reassembly_publish_checkpoint_prefix(candidate, *validates_to);
@@ -7866,11 +8004,750 @@ typedef struct {
   JpgOOOBridgeChoice choices[JPG_REASS_RETRY_CHOICES];
 } JpgReassemblyRetryFrame;
 
+#include "validator_search.h"
+
+enum {
+  JPG_BRIDGE_VERSION = 2,
+  JPG_BRIDGE_RAW_ANCHOR = 1,
+  JPG_BRIDGE_ANCHORED,
+  JPG_BRIDGE_GLOBAL,
+  JPG_BRIDGE_REFINE,
+  JPG_BRIDGE_READY,
+  JPG_BRIDGE_REFINE_CAPACITY = JPG_REASS_BRIDGE_SHORTLIST_SIZE + 1
+};
+
+enum {
+  JPG_BRIDGE_SOURCE_INVALID = 0,
+  JPG_BRIDGE_SOURCE_REGULAR,
+  JPG_BRIDGE_SOURCE_BLOCK,
+  JPG_BRIDGE_SOURCE_CHARACTER
+};
+
+// Populate from the prepared real prefix, not a speculative decoder snapshot.
+// Live decoder cache/progress never participates in resume matching. The
+// separately frozen seed is used for evaluation, not restored to the owner.
+typedef struct {
+  uint64_t fixed_prefix_blocks;
+  uint64_t entropy_start;
+  int64_t natural_tail_actual;
+  int64_t footer_actual;
+  uint64_t suffix_len;
+  uint32_t have_prefix_state;
+  uint32_t progressive;
+  uint32_t restart_interval;
+  uint32_t have_expected_restart;
+  uint32_t expected_restart;
+  uint32_t tail_has_zero_before_footer;
+  uint32_t restart_anchor_required;
+  JPGForwardScanChoice forward;
+} JpgBridgeInputs;
+
+typedef struct {
+  uint64_t file[8]; // dev, ino, size, mode, mtime sec/nsec, ctime sec/nsec
+  uint64_t source_kind;
+  uint64_t image_bytes; // FileMirror capacity; devices can have st_size == 0
+  uint64_t image_blocks;
+  uint64_t source_blocks;
+  uint64_t source_length;
+  uint64_t blocksize;
+  XXH128_hash_t view;
+  XXH128_hash_t metadata;
+  XXH128_hash_t semantics;
+} JpgBridgeBinding;
+
+// Every start/cursor below is PHYSICAL. Capacity is not admission policy.
+typedef struct {
+  uint32_t active;
+  uint32_t version;
+  uint64_t revision;
+  JpgBridgeBinding binding;
+  JpgBridgeInputs inputs;
+  JPGCarveState seed; // immutable evaluator-only snapshot, NEVER owner state
+  XXH128_hash_t seed_fingerprint;
+  uint32_t phase;
+  uint32_t run_len;
+  int64_t next_actual; // image_blocks is the exhausted sentinel
+  uint32_t anchored_trials; // RAW_ANCHOR shares this budget with ANCHORED
+  uint32_t global_trials;
+  uint32_t anchored_complete;
+  JpgOOOBridgeChoice best;
+  JpgOOOBridgeChoice baseline_entry;
+  JpgOOOBridgeChoice restart_entry;
+  JpgOOOBridgeChoice raw_best;
+  JpgOOOBridgeChoice raw_runner_up;
+  JpgOOOBridgeShortlist shortlist;
+  uint32_t refine_count;
+  uint32_t refine_index;
+  uint32_t refine_length; // next unprocessed length, 1..8 (9 exhausted)
+  uint32_t refine_qualified;
+  JpgOOOBridgeChoice refine_work[JPG_BRIDGE_REFINE_CAPACITY];
+  JpgOOOBridgeChoice refine_best; // original-scale scores
+  JpgOOOBridgeChoice refine_ranking_best; // scale-2 scores
+} JpgBridgeProgress;
+
+// Ephemeral transaction, never serialized. No owned or borrowed pointers.
+typedef struct {
+  uint64_t base_revision;
+  uint64_t resource_epoch;
+  JpgBridgeProgress next;
+} JpgBridgeTransaction;
+
+static inline bool jpg_bridge_bool_bytes(const void *field);
+static inline bool jpg_bridge_boundary_valid(const JpgBoundaryScore *score);
+static inline bool jpg_bridge_choice_valid(const JpgOOOBridgeChoice *choice,
+                                            uint64_t blocks);
+static inline bool jpg_bridge_inputs_valid(const JpgBridgeInputs *inputs,
+                                            const JpgBridgeBinding *binding);
+static inline XXH128_hash_t jpg_bridge_inputs_hash(const JpgBridgeInputs *inputs);
+static inline bool jpg_bridge_file_identity(uint64_t out[8]);
+static inline uint64_t jpg_bridge_source_kind(uint64_t mode);
+static inline bool jpg_bridge_identity_valid(const JpgBridgeBinding *binding);
+static inline XXH128_hash_t jpg_bridge_seed_fingerprint(const JPGCarveState *seed);
+static inline bool jpg_bridge_seed_valid(const JPGCarveState *seed,
+    const JpgBridgeInputs *inputs, const JpgBridgeBinding *binding);
+static inline bool jpg_bridge_capture_binding(CarveInfo *owner,
+    const JpgBridgeInputs *inputs, JpgBridgeBinding *out);
+static inline bool jpg_bridge_binding_equal(const JpgBridgeBinding *a,
+                                             const JpgBridgeBinding *b);
+static inline bool jpg_bridge_valid(const JpgBridgeProgress *progress);
+static inline void jpg_bridge_clear(JpgBridgeProgress *progress);
+static inline bool jpg_bridge_start(JpgBridgeProgress *progress,
+    const JpgBridgeBinding *binding, const JpgBridgeInputs *inputs,
+    const JPGCarveState *seed);
+static inline bool jpg_bridge_begin(const JpgBridgeProgress *live,
+    const JpgBridgeBinding *observed, JpgBridgeTransaction *transaction);
+static inline bool jpg_bridge_publish(JpgBridgeProgress *live,
+    const JpgBridgeTransaction *transaction, const JpgBridgeBinding *observed,
+    bool completed);
+static inline bool jpg_bridge_range_available(CarveInfo *owner, int64_t start,
+                                               uint64_t count);
+static inline bool jpg_bridge_choice_coordinates(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out, bool to_physical);
+static inline bool jpg_bridge_choice_to_physical(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out);
+static inline bool jpg_bridge_choice_from_physical(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out);
+
+static inline bool jpg_bridge_bool_bytes(const void *field) {
+  // Check raw representation before any _Bool lvalue read after deserialization.
+  unsigned char byte;
+  _Static_assert(sizeof(bool) == 1, "bridge codec requires one-byte bool");
+  memcpy(&byte, field, 1);
+  return byte <= 1;
+}
+
+static inline bool jpg_bridge_boundary_valid(const JpgBoundaryScore *score) {
+  return jpg_bridge_bool_bytes(&score->valid)
+      && isfinite(score->seam_mad) && isfinite(score->baseline_mad)
+      && isfinite(score->normalized);
+}
+
+static inline bool jpg_bridge_choice_valid(const JpgOOOBridgeChoice *c,
+                                            uint64_t blocks) {
+#define JPG_BBOOL(field) if (!jpg_bridge_bool_bytes(&c->field)) { return false; }
+  JPG_BBOOL(found) JPG_BBOOL(full_validates) JPG_BBOOL(direct_validates)
+  JPG_BBOOL(huffman_available) JPG_BBOOL(huffman_support)
+  JPG_BBOOL(progressive_entropy_supported) JPG_BBOOL(progressive_entropy_complete)
+  JPG_BBOOL(progressive_entropy_contiguous) JPG_BBOOL(baseline_rate_supported)
+  JPG_BBOOL(dc_discontinuity_supported) JPG_BBOOL(entropy_profile_supported)
+  JPG_BBOOL(hidden_boundary_candidate) JPG_BBOOL(apparent_continuation)
+#undef JPG_BBOOL
+  if (!jpg_bridge_boundary_valid(&c->boundary)
+      || !jpg_bridge_boundary_valid(&c->suffix_boundary)
+      || !isfinite(c->progressive_entropy_score)
+      || !isfinite(c->baseline_rate_deviation)
+      || !isfinite(c->entropy_profile_deviation)
+      || !isfinite(c->hidden_boundary_score)
+      || !isfinite(c->max_dc_discontinuity)) {
+    return false;
+  }
+  return !c->found || (c->moved_start >= 0
+      && (uint64_t)c->moved_start < blocks
+      && c->run_len >= JPG_REASS_OOO_MIN_RUN
+      && c->run_len <= JPG_REASS_OOO_MAX_RUN && c->run_len <= blocks
+      && c->suffix_start >= -1
+      && (c->suffix_start < 0 || (uint64_t)c->suffix_start < blocks)
+      && c->suffix_len <= blocks && (!c->suffix_len || c->suffix_start >= 0)
+      && c->hidden_boundary_rank <= JPG_HIDDEN_BOUNDARY_CHOICES);
+}
+
+static inline bool jpg_bridge_inputs_valid(const JpgBridgeInputs *i,
+                                            const JpgBridgeBinding *b) {
+  const JPGForwardScanChoice *f = &i->forward;
+#define JPG_FBOOL(field) if (!jpg_bridge_bool_bytes(&f->field)) { return false; }
+  JPG_FBOOL(found) JPG_FBOOL(validates) JPG_FBOOL(has_followon_support)
+  JPG_FBOOL(restart_not_due) JPG_FBOOL(have_boundary) JPG_FBOOL(reaches_trial_end)
+  JPG_FBOOL(near_trial_end) JPG_FBOOL(is_immediate)
+#undef JPG_FBOOL
+  return i->fixed_prefix_blocks <= UINT32_MAX
+      && i->fixed_prefix_blocks <= b->source_blocks
+      && i->entropy_start <= b->source_length
+      && i->natural_tail_actual >= -1
+      && (i->natural_tail_actual < 0 || (uint64_t)i->natural_tail_actual < b->image_blocks)
+      && i->footer_actual >= -1
+      && (i->footer_actual < 0 || (uint64_t)i->footer_actual < b->image_blocks)
+      && i->suffix_len <= JPG_REASS_OOO_MAX_RUN
+      && (!i->suffix_len || i->natural_tail_actual >= 0)
+      && i->have_prefix_state <= 1 && i->progressive <= 1
+      && i->restart_interval <= UINT16_MAX && i->have_expected_restart <= 1
+      && i->expected_restart <= UINT8_MAX && i->tail_has_zero_before_footer <= 1
+      && i->restart_anchor_required <= 1
+      && jpg_bridge_boundary_valid(&f->boundary)
+      && (!f->found || (f->actual >= 0 && (uint64_t)f->actual < b->image_blocks));
+}
+
+static inline XXH128_hash_t jpg_bridge_inputs_hash(const JpgBridgeInputs *i) {
+  XXH3_state_t hash;
+  XXH3_128bits_reset(&hash);
+  const JPGForwardScanChoice *f = &i->forward;
+  const uint64_t words[] = {
+    JPG_BRIDGE_VERSION, i->fixed_prefix_blocks, i->entropy_start,
+    (uint64_t)i->natural_tail_actual, (uint64_t)i->footer_actual, i->suffix_len,
+    i->have_prefix_state, i->progressive, i->restart_interval,
+    i->have_expected_restart, i->expected_restart, i->tail_has_zero_before_footer,
+    i->restart_anchor_required, f->found, f->validates, f->has_followon_support,
+    f->restart_not_due, f->have_boundary, f->reaches_trial_end, f->near_trial_end,
+    f->is_immediate, (uint64_t)f->actual, f->commit_validates_to,
+    f->direct_validates_to, f->score_validates_to, f->boundary.valid,
+    f->boundary.boundary_row
+  };
+  const double scores[] = {f->boundary.seam_mad, f->boundary.baseline_mad,
+                           f->boundary.normalized};
+  XXH3_128bits_update(&hash, words, sizeof(words));
+  XXH3_128bits_update(&hash, scores, sizeof(scores));
+  return XXH3_128bits_digest(&hash);
+}
+
+static inline bool jpg_bridge_file_identity(uint64_t out[8]) {
+  struct stat s;
+  if (!scalpel_state.image_pathname[0]
+      || stat(scalpel_state.image_pathname, &s) || s.st_size < 0) {
+    return false;
+  }
+  out[0] = s.st_dev; out[1] = s.st_ino; out[2] = s.st_size; out[3] = s.st_mode;
+#ifdef __APPLE__
+  out[4] = s.st_mtimespec.tv_sec; out[5] = s.st_mtimespec.tv_nsec;
+  out[6] = s.st_ctimespec.tv_sec; out[7] = s.st_ctimespec.tv_nsec;
+#else
+  out[4] = s.st_mtim.tv_sec; out[5] = s.st_mtim.tv_nsec;
+  out[6] = s.st_ctim.tv_sec; out[7] = s.st_ctim.tv_nsec;
+#endif
+  return true;
+}
+
+static inline uint64_t jpg_bridge_source_kind(uint64_t mode) {
+  if (S_ISREG(mode)) { return JPG_BRIDGE_SOURCE_REGULAR; }
+  if (S_ISBLK(mode)) { return JPG_BRIDGE_SOURCE_BLOCK; }
+  if (S_ISCHR(mode)) { return JPG_BRIDGE_SOURCE_CHARACTER; }
+  return JPG_BRIDGE_SOURCE_INVALID;
+}
+
+// Validate stat identity separately from backend capacity. No device is opened.
+static inline bool jpg_bridge_identity_valid(const JpgBridgeBinding *b) {
+  return b && b->image_bytes && b->source_kind != JPG_BRIDGE_SOURCE_INVALID
+      && b->source_kind == jpg_bridge_source_kind(b->file[3])
+      && (b->source_kind != JPG_BRIDGE_SOURCE_REGULAR || b->file[2] == b->image_bytes);
+}
+
+static inline XXH128_hash_t jpg_bridge_seed_fingerprint(const JPGCarveState *seed) {
+  // Integrity of the SAME fixed native-ABI snapshot, not live-cache identity.
+  // Capture/copy its complete representation once; do not recapture on save.
+  return XXH3_128bits(seed, sizeof(*seed));
+}
+
+static inline bool jpg_bridge_seed_valid(const JPGCarveState *s,
+    const JpgBridgeInputs *i, const JpgBridgeBinding *b) {
+  if (!s || !i || !b || !b->blocksize || !b->source_length) { return false; }
+  // Check every embedded bool before any typed read, including inert progress.
+#define JPG_SEED_BOOL(field) offsetof(JPGCarveState, field)
+#define JPG_SEED_FORWARD(field) \
+  JPG_SEED_BOOL(field.found), JPG_SEED_BOOL(field.validates), \
+  JPG_SEED_BOOL(field.has_followon_support), JPG_SEED_BOOL(field.restart_not_due), \
+  JPG_SEED_BOOL(field.have_boundary), JPG_SEED_BOOL(field.reaches_trial_end), \
+  JPG_SEED_BOOL(field.near_trial_end), JPG_SEED_BOOL(field.is_immediate), \
+  JPG_SEED_BOOL(field.boundary.valid)
+  static const size_t bools[] = {
+    JPG_SEED_BOOL(valid), JPG_SEED_BOOL(prev_validates),
+    JPG_SEED_BOOL(reassembly_seed_checked), JPG_SEED_BOOL(reassembly_seed_needs_search),
+    JPG_SEED_BOOL(hidden_boundary_recovery), JPG_SEED_BOOL(hidden_rejected_range_valid),
+    JPG_SEED_BOOL(have_sof), JPG_SEED_BOOL(is_progressive), JPG_SEED_BOOL(had_scan),
+    JPG_SEED_BOOL(huff_checkpoint.valid),
+    JPG_SEED_BOOL(run_order_progress.active), JPG_SEED_BOOL(run_order_progress.page_after_valid),
+    JPG_SEED_BOOL(run_order_progress.scan_group_active),
+    JPG_SEED_BOOL(run_order_progress.transpose_trial_initialized),
+    JPG_SEED_BOOL(run_order_progress.fallback_rollback_valid),
+    JPG_SEED_BOOL(run_order_progress.transpose_probe_mode),
+    JPG_SEED_BOOL(run_order_progress.transpose_refine_mode), JPG_SEED_BOOL(run_order_progress.best_valid),
+    JPG_SEED_BOOL(hidden_boundary_progress.active),
+    JPG_SEED_BOOL(hidden_boundary_progress.baseline_scan_initialized),
+    JPG_SEED_BOOL(hidden_boundary_progress.scan_complete), JPG_SEED_BOOL(hidden_boundary_progress.scan_wrapped),
+    JPG_SEED_BOOL(hidden_boundary_progress.choices_ready), JPG_SEED_BOOL(hidden_boundary_progress.previous_compatible),
+    JPG_SEED_BOOL(hidden_boundary_progress.rejected_successor_checked),
+    JPG_SEED_BOOL(hidden_boundary_progress.natural_scan_active),
+    JPG_SEED_BOOL(hidden_boundary_progress.natural_scan_complete),
+    JPG_SEED_BOOL(hidden_boundary_progress.natural_tail_search_initialized),
+    JPG_SEED_BOOL(hidden_boundary_progress.natural_probe_complete),
+    JPG_SEED_BOOL(footer_tail_progress.active), JPG_SEED_BOOL(footer_tail_progress.complete),
+    JPG_SEED_BOOL(footer_tail_progress.interval_active), JPG_SEED_BOOL(footer_tail_progress.local_complete),
+    JPG_SEED_BOOL(forward_scan_progress.active), JPG_SEED_BOOL(forward_scan_progress.pass_complete),
+    JPG_SEED_BOOL(forward_scan_progress.baseline_seed_prepared), JPG_SEED_BOOL(forward_scan_progress.progressive_seed_prepared),
+    JPG_SEED_BOOL(forward_scan_progress.baseline_seed_needs_search),
+    JPG_SEED_BOOL(forward_scan_progress.contiguous_tail_probed), JPG_SEED_BOOL(forward_scan_progress.backward_choice_found),
+    JPG_SEED_FORWARD(forward_scan_progress.best), JPG_SEED_FORWARD(forward_scan_progress.before_backward),
+    JPG_SEED_BOOL(forward_scan_progress.suffix_rollback.active)
+  };
+#undef JPG_SEED_FORWARD
+#undef JPG_SEED_BOOL
+  for (size_t n = 0; n < sizeof(bools) / sizeof(*bools); n++) {
+    if (!jpg_bridge_bool_bytes((const unsigned char *)s + bools[n])) { return false; }
+  }
+  for (size_t n = 0; n < JPG_MAX_QUANT_TABLES; n++) {
+    if (!jpg_bridge_bool_bytes(&s->quant_defined[n])) { return false; }
+  }
+  for (size_t n = 0; n < JPG_MAX_HUFFMAN_TABLES; n++) {
+    const JpgHuffmanTable *tables[] = {&s->dc_tables[n], &s->ac_tables[n]};
+    for (size_t t = 0; t < 2; t++) {
+      const JpgHuffmanTable *table = tables[t];
+      if (!jpg_bridge_bool_bytes(&table->defined)) { return false; }
+      if (table->defined) {
+        JpgHuffmanTable checked = *table;
+        if (table->total_codes > JPG_MAX_HUFFMAN_CODES
+            || !jpg_validate_huffman_table(&checked)
+            || checked.total_codes != table->total_codes
+            || memcmp(checked.maxcode, table->maxcode, sizeof(table->maxcode))
+            || memcmp(checked.valptr, table->valptr, sizeof(table->valptr))
+            || memcmp(checked.code, table->code, table->total_codes * sizeof(*table->code))
+            || memcmp(checked.size, table->size, table->total_codes * sizeof(*table->size))) {
+          return false;
+        }
+      }
+    }
+  }
+  // prev_length/prev_validates_to describe the earlier decode, before trimming.
+  // They are not retained-source bounds. Only guard frontier + 1 overflow.
+  // The caller captures fixed_prefix_blocks separately after forward previews;
+  // that live-cache getter need not equal this earlier evaluator snapshot.
+  if (i->have_prefix_state != s->valid || i->progressive != s->is_progressive
+      || i->restart_interval != s->restart_interval || i->entropy_start != s->entropy_start
+      || s->checkpoint_pos > b->source_length || s->prev_validates_to == UINT64_MAX
+      || s->max_observed_dc_diff < 0 || s->max_observed_dc_diff > INT32_MAX / 3
+      || s->num_components > JPG_MAX_COMPONENTS || s->scan_components > JPG_MAX_COMPONENTS
+      || (i->have_expected_restart && (!s->restart_interval || i->expected_restart > 7))) {
+    return false;
+  }
+  for (size_t n = 0; n < s->num_components; n++) {
+    const JpgComponent *c = &s->components[n];
+    if (!c->h_samp || c->h_samp > JPG_MAX_SAMPLING || !c->v_samp
+        || c->v_samp > JPG_MAX_SAMPLING || c->quant_tbl >= JPG_MAX_QUANT_TABLES) { return false; }
+  }
+  for (size_t n = 0; n < s->scan_components; n++) {
+    const JpgScanComponent *c = &s->scan_comp[n];
+    if (c->comp_idx >= s->num_components || c->dc_tbl >= JPG_MAX_HUFFMAN_TABLES
+        || c->ac_tbl >= JPG_MAX_HUFFMAN_TABLES) { return false; }
+  }
+  if (s->huff_checkpoint.valid) {
+    const JPGHuffmanCheckpoint *h = &s->huff_checkpoint;
+    if (!s->valid || !s->have_sof || !s->had_scan || s->is_progressive
+        || !s->width || !s->height || !s->num_components || !s->scan_components
+        || !s->max_h_samp || s->max_h_samp > JPG_MAX_SAMPLING
+        || !s->max_v_samp || s->max_v_samp > JPG_MAX_SAMPLING
+        || h->byte_pos < s->entropy_start || h->byte_pos > b->source_length
+        || h->byte_pos > s->prev_length || h->bit_pos > 8 || h->expected_rst > 7
+        || h->current_block > b->source_length / b->blocksize
+        || h->mcus_since_restart > h->mcu_count
+        || (s->restart_interval && h->mcus_since_restart > s->restart_interval)
+        || (i->have_expected_restart && i->expected_restart != h->expected_rst)) { return false; }
+    const uint64_t width = CEILDIV(s->width, s->max_h_samp * 8u);
+    const uint64_t height = CEILDIV(s->height, s->max_v_samp * 8u);
+    if (h->mcu_count > width * height) { return false; }
+  }
+  return true;
+}
+
+// Stable-boundary observation, NOT an atomic snapshot or whole-image digest.
+// Requires immutable input and frozen primary map/classification/offset metadata.
+// LIVE shadow coverage may grow; workers need not remain quiescent. Capture at
+// phase entry and preserve that ORIGINAL binding on save. Recapture at resume
+// and READY before adoption; any mismatch invalidates this entire decision.
+// Do not hash the full domain per trial. Transactions may use the last boundary
+// observation plus live range rechecks, but cannot adopt without the final
+// domain check. This relies on monotonic shadow growth between quiescent map
+// swaps; it does not provide an atomic check-and-adopt or an image-write guard.
+// Capture with the real owner restored/inflated; never on speculative bytes.
+// Caller rechecks at resume/publication boundaries and invalidates on mismatch.
+static inline bool jpg_bridge_capture_binding(CarveInfo *owner,
+    const JpgBridgeInputs *inputs, JpgBridgeBinding *out) {
+  // On failure the explicit INVALID kind prevents a caller from endlessly
+  // treating an unsupported source as STALE. Other fields are not usable.
+  if (out) { memset(out, 0, sizeof(*out)); }
+  if (!owner || !owner->b || !inputs || !out || !scalpel_state.filemirror
+      || !scalpel_state.blocksize || !scalpel_state.block_validation_complete
+      || !scalpel_state.search_specs || owner->needleidx < 0
+      || (uint32_t)owner->needleidx >= scalpel_state.num_specs) {
+    return false;
+  }
+  JpgBridgeBinding b = {0};
+  b.blocksize = scalpel_state.blocksize;
+  const uint64_t bytes = filemirror_filesize(scalpel_state.filemirror);
+  b.image_bytes = bytes;
+  b.image_blocks = bytes / b.blocksize + (bytes % b.blocksize != 0);
+  b.source_blocks = blockvector_get_num_blocks(owner->b);
+  b.source_length = blockvector_get_data_length(owner->b);
+  if (!b.image_blocks || b.image_blocks > INT64_MAX || !b.source_blocks
+      || b.source_blocks > b.image_blocks || !b.source_length
+      || b.source_length > SIZE_MAX
+      || 1 + (b.source_length - 1) / b.blocksize > b.source_blocks
+      || !jpg_bridge_inputs_valid(inputs, &b)
+      || !jpg_bridge_file_identity(b.file)) {
+    return false;
+  }
+  b.source_kind = jpg_bridge_source_kind(b.file[3]);
+  if (!jpg_bridge_identity_valid(&b)) {
+    return false;
+  }
+  b.view = validator_search_view(owner);
+  XXH3_state_t hash;
+  XXH3_128bits_reset(&hash);
+  const char policy[] = "private57fb9c1:bridge-seed-v2";
+  XXH3_128bits_update(&hash, policy, sizeof(policy));
+  const uint64_t flags[] = {scalpel_state.disable_shadow_peeking,
+    scalpel_state.block_validation_complete,
+    scalpel_state.search_specs[owner->needleidx].MAXIMUMSIZE};
+  XXH3_128bits_update(&hash, flags, sizeof(flags));
+  // Zero evidence affects suffix length, raw-anchor plausibility and filters.
+  for (uint64_t n = 0; n < b.image_blocks; n++) {
+    uint8_t zero = filemirror_actual_block_is_zero(scalpel_state.filemirror, n);
+    XXH3_128bits_update(&hash, &zero, sizeof(zero));
+  }
+  SearchSpecOffsets *offsets = &scalpel_state.search_specs[owner->needleidx].offsets;
+  // These arrays are frozen during reassembly, like the existing bridge caller.
+  XXH3_128bits_update(&hash, &offsets->numheaders, sizeof(offsets->numheaders));
+  XXH3_128bits_update(&hash, &offsets->numfooters, sizeof(offsets->numfooters));
+  if (offsets->numheaders > SIZE_MAX / sizeof(uint64_t)
+      || offsets->numfooters > SIZE_MAX / sizeof(uint64_t)
+      || (offsets->numheaders && !offsets->headers)
+      || (offsets->numfooters && !offsets->footers)) {
+    return false;
+  }
+  if (offsets->numheaders) {
+    XXH3_128bits_update(&hash, offsets->headers, offsets->numheaders * sizeof(uint64_t));
+  }
+  if (offsets->numfooters) {
+    XXH3_128bits_update(&hash, offsets->footers, offsets->numfooters * sizeof(uint64_t));
+  }
+  b.metadata = XXH3_128bits_digest(&hash);
+  b.semantics = jpg_bridge_inputs_hash(inputs);
+  uint64_t after[8];
+  if (!jpg_bridge_file_identity(after) || memcmp(b.file, after, sizeof(after))) {
+    return false;
+  }
+  *out = b;
+  return true;
+}
+
+static inline bool jpg_bridge_binding_equal(const JpgBridgeBinding *a,
+                                             const JpgBridgeBinding *b) {
+  return a && b && !memcmp(a->file, b->file, sizeof(a->file))
+      && a->source_kind == b->source_kind && a->image_bytes == b->image_bytes
+      && a->image_blocks == b->image_blocks && a->source_blocks == b->source_blocks
+      && a->source_length == b->source_length && a->blocksize == b->blocksize
+      && XXH128_isEqual(a->view, b->view) && XXH128_isEqual(a->metadata, b->metadata)
+      && XXH128_isEqual(a->semantics, b->semantics);
+}
+
+static inline bool jpg_bridge_valid(const JpgBridgeProgress *p) {
+  if (!p || p->active > 1) {
+    return false;
+  }
+  if (!p->active) {
+    const JpgBridgeProgress empty = {0};
+    return !memcmp(p, &empty, sizeof(*p));
+  }
+  const JpgBridgeBinding *b = &p->binding;
+  if (p->version != JPG_BRIDGE_VERSION || !p->revision || !b->image_blocks
+      || b->image_blocks > INT64_MAX || !b->blocksize || !b->source_blocks
+      || b->source_blocks > b->image_blocks || !b->source_length
+      || b->source_length > SIZE_MAX
+      || 1 + (b->source_length - 1) / b->blocksize > b->source_blocks
+      || !jpg_bridge_identity_valid(b)
+      || b->image_bytes / b->blocksize + (b->image_bytes % b->blocksize != 0) != b->image_blocks
+      || p->phase < JPG_BRIDGE_RAW_ANCHOR || p->phase > JPG_BRIDGE_READY
+      || p->run_len < 1 || p->run_len > JPG_REASS_OOO_MAX_RUN
+      || p->next_actual < 0 || (uint64_t)p->next_actual > b->image_blocks
+      || p->anchored_trials > JPG_REASS_OOO_MAX_TRIALS
+      || p->global_trials > JPG_REASS_OOO_MAX_TRIALS || p->anchored_complete > 1
+      || p->shortlist.count > JPG_REASS_BRIDGE_SHORTLIST_SIZE
+      || p->shortlist.entry_only_count > JPG_REASS_BRIDGE_SHORTLIST_SIZE
+      || p->refine_count > JPG_BRIDGE_REFINE_CAPACITY
+      || p->refine_index > p->refine_count
+      || (p->phase == JPG_BRIDGE_REFINE && p->refine_count
+          && p->refine_index >= p->refine_count)
+      || p->refine_length < 1
+      || p->refine_length > JPG_REASS_OOO_MAX_RUN + 1
+      || p->refine_qualified > JPG_REASS_OOO_MAX_RUN
+      || !jpg_bridge_inputs_valid(&p->inputs, b)
+      || !XXH128_isEqual(b->semantics, jpg_bridge_inputs_hash(&p->inputs))
+      || !jpg_bridge_seed_valid(&p->seed, &p->inputs, b)
+      || !XXH128_isEqual(p->seed_fingerprint, jpg_bridge_seed_fingerprint(&p->seed))) {
+    return false;
+  }
+  const JpgOOOBridgeChoice *singles[] = {&p->best, &p->baseline_entry,
+    &p->restart_entry, &p->raw_best, &p->raw_runner_up, &p->refine_best,
+    &p->refine_ranking_best};
+  for (size_t i = 0; i < sizeof(singles) / sizeof(*singles); i++) {
+    if (!jpg_bridge_choice_valid(singles[i], b->image_blocks)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < JPG_REASS_BRIDGE_SHORTLIST_SIZE; i++) {
+    if (!jpg_bridge_choice_valid(&p->shortlist.choices[i], b->image_blocks)
+        || !jpg_bridge_choice_valid(&p->shortlist.entry_only_choices[i], b->image_blocks)
+        || (i < p->shortlist.count && !p->shortlist.choices[i].found)
+        || (i < p->shortlist.entry_only_count && !p->shortlist.entry_only_choices[i].found)) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < JPG_BRIDGE_REFINE_CAPACITY; i++) {
+    if (!jpg_bridge_choice_valid(&p->refine_work[i], b->image_blocks)
+        || (i < p->refine_count && !p->refine_work[i].found)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static inline void jpg_bridge_clear(JpgBridgeProgress *p) {
+  memset(p, 0, sizeof(*p));
+}
+
+static inline bool jpg_bridge_start(JpgBridgeProgress *p,
+    const JpgBridgeBinding *binding, const JpgBridgeInputs *inputs,
+    const JPGCarveState *seed) {
+  if (!p || p->active || !binding || !inputs || !seed) {
+    return false;
+  }
+  JpgBridgeProgress next = {0};
+  next.active = 1; next.version = JPG_BRIDGE_VERSION; next.revision = 1;
+  next.binding = *binding; next.inputs = *inputs;
+  memcpy(&next.seed, seed, sizeof(next.seed));
+  next.seed_fingerprint = jpg_bridge_seed_fingerprint(&next.seed);
+  next.phase = inputs->progressive ? JPG_BRIDGE_RAW_ANCHOR : JPG_BRIDGE_ANCHORED;
+  next.run_len = 1; next.refine_length = 1;
+  if (!jpg_bridge_valid(&next)) {
+    return false;
+  }
+  *p = next;
+  return true;
+}
+
+static inline bool jpg_bridge_begin(const JpgBridgeProgress *live,
+    const JpgBridgeBinding *observed, JpgBridgeTransaction *t) {
+  if (!t || !jpg_bridge_valid(live) || !live->active
+      || live->phase == JPG_BRIDGE_READY
+      || !jpg_bridge_binding_equal(&live->binding, observed)) {
+    return false;
+  }
+  t->base_revision = live->revision;
+  t->resource_epoch = jpg_decoder_resource_epoch;
+  t->next = *live;
+  return true;
+}
+
+// Rank using existing policy into t->next, with the TLS shortlist temporarily
+// aimed at scratch and restored on every exit. Restore owner before publish.
+// observed may be the last boundary observation under the capture contract.
+// A completed scratch result is not permission to adopt; READY needs recapture.
+// completed includes conclusive negatives/filter skips; NOT interrupted bool
+// evaluator failures. Charge trial budgets in scratch only, once on completion.
+// A stop requested AFTER completion does not discard the completed transaction.
+static inline bool jpg_bridge_publish(JpgBridgeProgress *live,
+    const JpgBridgeTransaction *t, const JpgBridgeBinding *observed, bool completed) {
+  if (!completed || !t || !jpg_bridge_valid(live) || !live->active
+      || live->phase == JPG_BRIDGE_READY || live->revision == UINT64_MAX
+      || t->base_revision != live->revision || t->next.revision != live->revision
+      || t->resource_epoch != jpg_decoder_resource_epoch
+      || !jpg_bridge_valid(&t->next) || !t->next.active
+      || !jpg_bridge_binding_equal(&live->binding, &t->next.binding)
+      || !XXH128_isEqual(live->seed_fingerprint, t->next.seed_fingerprint)
+      || memcmp(&live->seed, &t->next.seed, sizeof(live->seed))
+      || !jpg_bridge_binding_equal(&live->binding, observed)
+      || t->next.anchored_trials < live->anchored_trials
+      || t->next.anchored_trials - live->anchored_trials > 1
+      || t->next.global_trials < live->global_trials
+      || t->next.global_trials - live->global_trials > 1
+      || (live->phase != JPG_BRIDGE_GLOBAL && t->next.global_trials != live->global_trials)
+      || ((live->phase == JPG_BRIDGE_GLOBAL || live->phase == JPG_BRIDGE_REFINE)
+          && t->next.anchored_trials != live->anchored_trials)) {
+    return false;
+  }
+  *live = t->next;
+  live->revision++;
+  return true;
+}
+
+static inline bool jpg_bridge_range_available(CarveInfo *owner, int64_t start,
+                                               uint64_t count) {
+  const uint64_t available = filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (!owner || !owner->b || start < 0 || (uint64_t)start >= available
+      || count > available - (uint64_t)start) {
+    return false;
+  }
+  for (uint64_t n = 0; n < count; n++) {
+    const int64_t actual = filemirror_actual_blocknumber(scalpel_state.filemirror, start + n);
+    if (filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || filemirror_get_blocktype(scalpel_state.filemirror, actual, owner->needleidx)
+            == BLOCK_CONFIDENCE_INVALID) {
+      return false;
+    }
+    for (uint64_t i = 0; i < blockvector_get_num_blocks(owner->b); i++) {
+      if (blockvector_get_actual_blocknumber(owner->b, i) == actual) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Full domain equality, not a retained suffix_len signature, binds any footer
+// validation beyond that suffix. Map suffix_start even when suffix_len is zero.
+static inline bool jpg_bridge_choice_coordinates(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out, bool to_physical) {
+  if (!source || !out || !jpg_bridge_binding_equal(bound, observed)
+      || !jpg_bridge_choice_valid(source, bound->image_blocks)) {
+    return false;
+  }
+  JpgOOOBridgeChoice c = *source;
+  if (c.found) {
+    if (!to_physical) {
+      c.moved_start = filemirror_apparent_blocknumber(scalpel_state.filemirror, c.moved_start);
+      if (c.suffix_start >= 0) {
+        c.suffix_start = filemirror_apparent_blocknumber(scalpel_state.filemirror, c.suffix_start);
+        if (c.suffix_start < 0) {
+          return false;
+        }
+      }
+    }
+    if (!jpg_bridge_range_available(owner, c.moved_start, c.run_len)
+        || (c.suffix_len && !jpg_bridge_range_available(owner, c.suffix_start, c.suffix_len))) {
+      return false;
+    }
+    if (to_physical) {
+      c.moved_start = filemirror_actual_blocknumber(scalpel_state.filemirror, c.moved_start);
+      if (c.suffix_start >= 0) {
+        if ((uint64_t)c.suffix_start >= filemirror_apparent_blocks(scalpel_state.filemirror)) {
+          return false;
+        }
+        c.suffix_start = filemirror_actual_blocknumber(scalpel_state.filemirror, c.suffix_start);
+      }
+    }
+  }
+  *out = c;
+  return true;
+}
+
+static inline bool jpg_bridge_choice_to_physical(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out) {
+  return jpg_bridge_choice_coordinates(owner, bound, observed, source, out, true);
+}
+
+static inline bool jpg_bridge_choice_from_physical(CarveInfo *owner,
+    const JpgBridgeBinding *bound, const JpgBridgeBinding *observed,
+    const JpgOOOBridgeChoice *source, JpgOOOBridgeChoice *out) {
+  return jpg_bridge_choice_coordinates(owner, bound, observed, source, out, false);
+}
+
+#include "jpg-preheader.h"
+
+// Coordinates stay apparent only while the complete original search-view
+// binding matches. Each lookahead keeps its own scan rather than overwriting
+// the parent scan's completed work.
+typedef struct {
+  uint32_t active, version, prefer_continuation, phase;
+  uint64_t apparent_blocks, trials[2], completed;
+  int64_t next, local_first, tail;
+  JpgBridgeBinding binding;
+  JpgBridgeInputs inputs;
+  JPGCarveState seed;
+  JpgPreheaderTls tls;
+  JpgOOOBridgeChoice best;
+  JpgOOOBridgeShortlist shortlist;
+  XXH128_hash_t integrity;
+} JpgScatterProgress;
+
+typedef enum {
+  JPG_SCATTER_COMPLETE, JPG_SCATTER_PAUSED, JPG_SCATTER_RESOURCE,
+  JPG_SCATTER_STALE, JPG_SCATTER_INVALID
+} JpgScatterResult;
+static _Thread_local JpgScatterResult jpg_scatter_result;
+
+static inline void jpg_scatter_seal(JpgScatterProgress *p) {
+  p->integrity = XXH3_128bits(p, offsetof(JpgScatterProgress, integrity));
+}
+
+static inline bool jpg_scatter_valid(const JpgScatterProgress *p) {
+  if (!p || p->active > 1) {
+    return false;
+  }
+  if (!p->active) {
+    const JpgScatterProgress empty = {0};
+    return !memcmp(p, &empty, sizeof(*p));
+  }
+  const JpgBridgeBinding *b = &p->binding;
+  if (!XXH128_isEqual(p->integrity,
+          XXH3_128bits(p, offsetof(JpgScatterProgress, integrity)))
+      || p->version != 1 || p->prefer_continuation > 1 || p->phase > 2
+      || !b->image_blocks || b->image_blocks > INT64_MAX || !b->blocksize
+      || !b->source_blocks || b->source_blocks > b->image_blocks
+      || !b->source_length || b->source_length > SIZE_MAX
+      || 1 + (b->source_length - 1) / b->blocksize > b->source_blocks
+      || !jpg_bridge_identity_valid(b)
+      || b->image_bytes / b->blocksize + (b->image_bytes % b->blocksize != 0) != b->image_blocks
+      || !p->apparent_blocks || p->apparent_blocks > b->image_blocks
+      || p->tail < 0 || (uint64_t)p->tail >= p->apparent_blocks
+      || p->local_first < 0 || p->local_first > p->tail
+      || p->local_first != (p->tail > JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS
+          ? p->tail - JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS : 0)
+      || p->next < -1 || p->next > (int64_t)p->apparent_blocks
+      || (p->phase == 0 && (p->next >= p->tail || p->next < p->local_first - 1))
+      || (p->phase == 1 && p->next < 0)
+      || p->trials[0] > JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS
+      || p->trials[1] > JPG_REASS_OOO_MAX_TRIALS
+      || p->completed != p->trials[0] + p->trials[1]
+      || !jpg_bridge_inputs_valid(&p->inputs, b)
+      || !XXH128_isEqual(b->semantics, jpg_bridge_inputs_hash(&p->inputs))
+      || !jpg_preheader_seed_valid(&p->seed, &p->inputs, b)
+      || !jpg_preheader_tls_valid(&p->tls)
+      || !jpg_bridge_choice_valid(&p->best, p->apparent_blocks)
+      || p->shortlist.count > JPG_REASS_BRIDGE_SHORTLIST_SIZE
+      || p->shortlist.entry_only_count > JPG_REASS_BRIDGE_SHORTLIST_SIZE) {
+    return false;
+  }
+  for (uint32_t n = 0; n < JPG_REASS_BRIDGE_SHORTLIST_SIZE; n++) {
+    if (!jpg_bridge_choice_valid(&p->shortlist.choices[n], p->apparent_blocks)
+        || !jpg_bridge_choice_valid(&p->shortlist.entry_only_choices[n], p->apparent_blocks)
+        || (n < p->shortlist.count && !p->shortlist.choices[n].found)
+        || (n < p->shortlist.entry_only_count && !p->shortlist.entry_only_choices[n].found)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 typedef struct JpgReassemblyRetrySearch {
   bool replay_started;
   uint32_t attempts;
   uint32_t frame_count;
   JpgReassemblyRetryFrame frames[JPG_REASS_RETRY_FRAMES];
+  JpgBridgeProgress bridge;
+  JpgPreheaderProgress preheader;
+  JpgScatterProgress scatter[1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES];
+  XXH128_hash_t repeated_span;
+  XXH128_hash_t overlap;
 } JpgReassemblyRetrySearch;
 
 typedef struct {
@@ -7891,6 +8768,13 @@ struct JpgSavedRetrySearch {
   uint32_t attempts;
   uint32_t frame_count;
   JpgSavedRetryFrame frames[JPG_REASS_RETRY_FRAMES];
+  JPGReassemblyFallback fallback;
+  int64_t *fallback_actuals;
+  JpgBridgeProgress bridge;
+  JpgPreheaderProgress preheader;
+  JpgScatterProgress scatter[1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES];
+  XXH128_hash_t repeated_span;
+  XXH128_hash_t overlap;
 };
 
 // Release every saved prefix and its search state.
@@ -7901,6 +8785,7 @@ static inline void jpg_retry_storage_free(JpgSavedRetrySearch **storage) {
   for (uint32_t i = 0; i < (*storage)->frame_count; i++) {
     free((*storage)->frames[i].runs);
   }
+  free((*storage)->fallback_actuals);
   free(*storage);
   *storage = NULL;
 }
@@ -7914,6 +8799,14 @@ jpg_retry_storage_clone(const JpgSavedRetrySearch *source) {
   JpgSavedRetrySearch *copy = malloc(sizeof(*copy));
   check_memory_allocation(copy, __LINE__, __FILE__, "jpg saved retries");
   *copy = *source;
+  copy->fallback_actuals = NULL;
+  if (source->fallback.pending) {
+    const size_t bytes = source->fallback.num_blocks * sizeof(int64_t);
+    copy->fallback_actuals = malloc(bytes);
+    check_memory_allocation(copy->fallback_actuals, __LINE__, __FILE__,
+                            "jpg saved fallback prefix");
+    memcpy(copy->fallback_actuals, source->fallback_actuals, bytes);
+  }
   for (uint32_t i = 0; i < copy->frame_count; i++) {
     const uint64_t count = copy->frames[i].run_count;
     copy->frames[i].runs = malloc(count * sizeof(JpgRetryRun));
@@ -7923,6 +8816,135 @@ jpg_retry_storage_clone(const JpgSavedRetrySearch *source) {
            count * sizeof(JpgRetryRun));
   }
   return copy;
+}
+
+// Keep the alternate prefix alongside, rather than instead of, active work.
+// Saved positions are physical so unrelated covering cannot move the prefix.
+static inline void jpg_save_fallback_checkpoint(
+    JpgSavedRetrySearch **saved, const JPGReassemblyFallback *fallback) {
+  if (!fallback || !fallback->pending) {
+    return;
+  }
+  if (!*saved) {
+    *saved = calloc(1, sizeof(**saved));
+    check_memory_allocation(*saved, __LINE__, __FILE__, "jpg fallback checkpoint");
+  }
+  JpgSavedRetrySearch *value = *saved;
+  value->fallback = *fallback;
+  value->fallback.apparent_blocks = NULL;
+  const uint64_t count = fallback->num_blocks;
+  const uint64_t available = filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (!count || count > SIZE_MAX / sizeof(int64_t)) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Invalid JPEG fallback prefix",
+                 __LINE__, __FILE__);
+  }
+  value->fallback_actuals = malloc(count * sizeof(int64_t));
+  check_memory_allocation(value->fallback_actuals, __LINE__, __FILE__,
+                          "jpg fallback positions");
+  for (uint64_t i = 0; i < count; i++) {
+    const int64_t apparent = fallback->apparent_blocks[i];
+    if (apparent < 0 || (uint64_t)apparent >= available) {
+      handle_error(SCALPEL_GENERAL_ABORT, "Invalid JPEG fallback position",
+                   __LINE__, __FILE__);
+    }
+    value->fallback_actuals[i] = filemirror_actual_blocknumber(
+        scalpel_state.filemirror, apparent);
+  }
+  if (fallback->block_choice_start >= 0) {
+    value->fallback.block_choice_start =
+        (uint64_t)fallback->block_choice_start < available
+        ? filemirror_actual_blocknumber(scalpel_state.filemirror,
+                                         fallback->block_choice_start)
+        : INT64_MAX;
+  }
+}
+
+// Discard an alternative only when its source or selected block is unavailable.
+static inline void jpg_load_fallback_checkpoint(
+    const JpgSavedRetrySearch *saved, JPGReassemblyFallback *fallback) {
+  if (!saved || !saved->fallback.pending) {
+    return;
+  }
+  const JPGReassemblyFallback *source = &saved->fallback;
+  const uint64_t available = filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (!source->num_blocks || source->num_blocks > available
+      || source->num_blocks > SIZE_MAX / sizeof(int64_t)
+      || !source->choice.found || !jpg_retry_actual_available(source->choice.actual)) {
+    return;
+  }
+  *fallback = *source;
+  fallback->apparent_blocks = malloc(source->num_blocks * sizeof(int64_t));
+  check_memory_allocation(fallback->apparent_blocks, __LINE__, __FILE__,
+                          "jpg resumed fallback positions");
+  for (uint64_t i = 0; i < source->num_blocks; i++) {
+    const int64_t actual = saved->fallback_actuals[i];
+    if (!jpg_retry_actual_available(actual)) {
+      jpg_reassembly_clear_fallback(fallback);
+      return;
+    }
+    fallback->apparent_blocks[i] = filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, actual);
+    if (fallback->apparent_blocks[i] < 0) {
+      jpg_reassembly_clear_fallback(fallback);
+      return;
+    }
+  }
+  fallback->choice.apparent = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, source->choice.actual);
+  if (fallback->choice.apparent < 0) {
+    jpg_reassembly_clear_fallback(fallback);
+    return;
+  }
+  if (fallback->block_choice_start == INT64_MAX) {
+    fallback->block_choice_start = (int64_t)available;
+  }
+  else if (fallback->block_choice_start >= 0) {
+    fallback->block_choice_start =
+        jpg_reassembly_apparent_lower_bound(fallback->block_choice_start);
+  }
+}
+
+// Bound saved position allocations by geometry and the remaining file bytes.
+static inline bool jpg_transfer_fallback_checkpoint(
+    JpgSavedRetrySearch *saved, FILE *fp, StateSerialization mode) {
+  uint32_t present = saved->fallback.pending ? 1 : 0;
+  if (!jpg_retry_transfer(fp, &present, sizeof(present), mode) || present > 1) {
+    return false;
+  }
+  if (!present) {
+    return true;
+  }
+  JPGReassemblyFallback *fallback = &saved->fallback;
+  if (!jpg_retry_transfer(fp, fallback, sizeof(*fallback), mode)
+      || !fallback->pending || fallback->apparent_blocks != NULL
+      || !fallback->num_blocks || fallback->num_blocks > INT64_MAX
+      || fallback->num_blocks > SIZE_MAX / sizeof(int64_t)
+      || !scalpel_state.blocksize || !fallback->length
+      || fallback->num_blocks < 1 + (fallback->length - 1) / scalpel_state.blocksize
+      || !fallback->choice.found || fallback->choice.actual < 0) {
+    return false;
+  }
+  const size_t bytes = fallback->num_blocks * sizeof(int64_t);
+  if (mode == DESERIALIZE) {
+    const off_t position = ftello(fp);
+    struct stat status;
+    if (position < 0 || fstat(fileno(fp), &status) != 0
+        || status.st_size < position || (uint64_t)(status.st_size - position) < bytes) {
+      return false;
+    }
+    saved->fallback_actuals = malloc(bytes);
+    check_memory_allocation(saved->fallback_actuals, __LINE__, __FILE__,
+                            "jpg restored fallback positions");
+  }
+  if (!jpg_retry_transfer(fp, saved->fallback_actuals, bytes, mode)) {
+    return false;
+  }
+  for (uint64_t i = 0; i < fallback->num_blocks; i++) {
+    if (saved->fallback_actuals[i] < 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Check bounds before accessing the actual block map.
@@ -8015,13 +9037,41 @@ static inline bool jpg_retry_load_choice(JpgOOOBridgeChoice *choice,
 // Prefixes are compact physical runs; no trial bytes are retained or written.
 static inline JpgSavedRetrySearch *
 jpg_retry_store(const JpgReassemblyRetrySearch *search) {
-  if (!search || (!search->frame_count && !search->attempts)) {
+  if (!search) {
+    return NULL;
+  }
+  if (!jpg_bridge_valid(&search->bridge)) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT, "Invalid JPEG bridge progress",
+                 __LINE__, __FILE__);
+  }
+  if (!jpg_preheader_valid(&search->preheader)) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT, "Invalid JPEG preheader progress",
+                 __LINE__, __FILE__);
+  }
+  bool scatter_active = false;
+  for (size_t n = 0; n < 1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES; n++) {
+    if (!jpg_scatter_valid(&search->scatter[n])) {
+      handle_error(SCALPEL_ERROR_CHECKPOINT, "Invalid JPEG scatter progress",
+                   __LINE__, __FILE__);
+    }
+    scatter_active = scatter_active || search->scatter[n].active;
+  }
+  if (!search->frame_count && !search->attempts && !search->bridge.active
+      && !search->preheader.active && !scatter_active
+      && !search->repeated_span.low64 && !search->repeated_span.high64
+      && !search->overlap.low64 && !search->overlap.high64) {
     return NULL;
   }
   JpgSavedRetrySearch *saved = calloc(1, sizeof(*saved));
   check_memory_allocation(saved, __LINE__, __FILE__, "jpg retry checkpoint");
   saved->replay_started = search->replay_started;
   saved->attempts = search->attempts;
+  // Saving retains the original dependencies, rather than recertifying ranks.
+  saved->bridge = search->bridge;
+  saved->preheader = search->preheader;
+  saved->repeated_span = search->repeated_span;
+  saved->overlap = search->overlap;
+  memcpy(saved->scatter, search->scatter, sizeof(saved->scatter));
   const uint64_t available =
       filemirror_apparent_blocks(scalpel_state.filemirror);
   for (uint32_t i = 0; i < search->frame_count; i++) {
@@ -8086,6 +9136,11 @@ static inline void jpg_retry_load(const JpgSavedRetrySearch *saved,
   }
   search->replay_started = saved->replay_started;
   search->attempts = saved->attempts;
+  search->bridge = saved->bridge;
+  search->preheader = saved->preheader;
+  search->repeated_span = saved->repeated_span;
+  search->overlap = saved->overlap;
+  memcpy(search->scatter, saved->scatter, sizeof(search->scatter));
   const uint64_t available =
       filemirror_apparent_blocks(scalpel_state.filemirror);
   for (uint32_t i = 0; i < saved->frame_count; i++) {
@@ -8213,10 +9268,10 @@ static inline bool jpg_retry_frame_valid(const JpgSavedRetryFrame *saved) {
 // ownership.
 static inline bool jpg_serialize_carve_state(void **state, FILE *fp,
                                              StateSerialization mode) {
-  uint64_t magic = UINT64_C(0x4a50474657524434);
+  uint64_t magic = UINT64_C(0x4a5047524f4c4c38);
   JPGStoredCarveState *value = mode == SERIALIZE ? *state : NULL;
   bool okay = jpg_retry_transfer(fp, &magic, sizeof(magic), mode) &&
-              magic == UINT64_C(0x4a50474657524434);
+              magic == UINT64_C(0x4a5047524f4c4c38);
   if (mode == DESERIALIZE && okay) {
     value = calloc(1, sizeof(*value));
     check_memory_allocation(value, __LINE__, __FILE__, "jpg restored state");
@@ -8277,6 +9332,32 @@ static inline bool jpg_serialize_carve_state(void **state, FILE *fp,
                                 sizeof(entry->signatures), mode);
     }
   }
+  if (okay && present) {
+    okay = jpg_transfer_fallback_checkpoint(value->retry, fp, mode);
+  }
+  if (okay && present) {
+    okay = jpg_retry_transfer(fp, &value->retry->bridge,
+                              sizeof(value->retry->bridge), mode)
+        && jpg_bridge_valid(&value->retry->bridge);
+  }
+  if (okay && present) {
+    okay = jpg_retry_transfer(fp, &value->retry->preheader,
+                              sizeof(value->retry->preheader), mode)
+        && jpg_preheader_valid(&value->retry->preheader);
+  }
+  for (size_t n = 0; okay && present && n < 1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES; n++) {
+    okay = jpg_retry_transfer(fp, &value->retry->scatter[n],
+                              sizeof(value->retry->scatter[n]), mode)
+        && jpg_scatter_valid(&value->retry->scatter[n]);
+  }
+  if (okay && present) {
+    okay = jpg_retry_transfer(fp, &value->retry->repeated_span,
+                              sizeof(value->retry->repeated_span), mode);
+  }
+  if (okay && present) {
+    okay = jpg_retry_transfer(fp, &value->retry->overlap,
+                              sizeof(value->retry->overlap), mode);
+  }
   if (!okay) {
     if (mode == DESERIALIZE) {
       jpg_free_carve_state((void **)&value);
@@ -8302,6 +9383,7 @@ static inline void jpg_save_retry_checkpoint(CarveInfo *candidate) {
     value.decoder = ((JPGStoredCarveState *)stored)->decoder;
   }
   value.retry = jpg_retry_store(jpg_active_retry_search);
+  jpg_save_fallback_checkpoint(&value.retry, jpg_active_fallback);
   carve_put_state(candidate->carvehashkey, &value);
   jpg_retry_storage_free(&value.retry);
   jpg_free_carve_state(&stored);
@@ -8309,13 +9391,15 @@ static inline void jpg_save_retry_checkpoint(CarveInfo *candidate) {
 
 // Transfer saved alternatives into the invocation's mutable search state.
 static inline void jpg_load_retry_checkpoint(CarveInfo *candidate,
-                                             JpgReassemblyRetrySearch *search) {
+                                             JpgReassemblyRetrySearch *search,
+                                             JPGReassemblyFallback *fallback) {
   void *stored = carve_get_state(candidate->carvehashkey);
   if (!stored) {
     return;
   }
   JPGStoredCarveState *value = stored;
   jpg_retry_load(value->retry, search);
+  jpg_load_fallback_checkpoint(value->retry, fallback);
   jpg_retry_storage_free(&value->retry);
   carve_put_state(candidate->carvehashkey, value);
   jpg_free_carve_state(&stored);
@@ -9131,14 +10215,45 @@ static inline bool jpg_reassembly_next_header_apparent(
   return found;
 }
 
-static inline bool jpg_reassembly_next_footer_apparent(
+// EOI is two bytes and may straddle physical blocks. Require both mapped bytes.
+static inline bool jpg_reassembly_footer_blocks(
+    uint64_t offset, int64_t *first_apparent, int64_t *last_apparent) {
+  const uint64_t bs = scalpel_state.blocksize;
+  if (!bs || !scalpel_state.filemirror || !first_apparent || !last_apparent) {
+    return false;
+  }
+  const uint64_t bytes = filemirror_filesize(scalpel_state.filemirror);
+  if (offset >= bytes || bytes - offset < 2) {
+    return false;
+  }
+  const uint64_t first_actual = offset / bs;
+  const uint64_t last_actual = (offset + 1) / bs;
+  if (last_actual > INT64_MAX) {
+    return false;
+  }
+  const int64_t first = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, (int64_t)first_actual);
+  const int64_t last = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, (int64_t)last_actual);
+  if (first < 0 || last < first
+      || (uint64_t)(last - first) != last_actual - first_actual) {
+    return false;
+  }
+  *first_apparent = first;
+  *last_apparent = last;
+  return true;
+}
+
+static inline bool jpg_reassembly_next_footer_extent(
     CarveInfo *candidate,
     int64_t min_apparent,
     int64_t max_apparent,
-    int64_t *next_footer_apparent) {
+    int64_t *next_footer_apparent,
+    int64_t *next_footer_first) {
   SearchSpec *spec;
   bool found = false;
   int64_t best = 0;
+  int64_t best_first = 0;
 
   if (!candidate || !next_footer_apparent || scalpel_state.blocksize == 0
       || min_apparent < 0 || max_apparent <= min_apparent) {
@@ -9149,29 +10264,37 @@ static inline bool jpg_reassembly_next_footer_apparent(
   for (uint64_t footer_index = 0;
        footer_index < spec->offsets.numfooters;
        footer_index++) {
-    int64_t footer_actual_block =
-        (int64_t)(spec->offsets.footers[footer_index]
-                  / scalpel_state.blocksize);
+    int64_t first_apparent_block;
     int64_t footer_apparent_block;
 
-    if (footer_actual_block < 0) {
+    if (!jpg_reassembly_footer_blocks(spec->offsets.footers[footer_index],
+                                      &first_apparent_block,
+                                      &footer_apparent_block)) {
       continue;
     }
-    footer_apparent_block =
-        filemirror_apparent_blocknumber(scalpel_state.filemirror,
-                                        footer_actual_block);
-    if (footer_apparent_block >= min_apparent
+    if (first_apparent_block >= min_apparent
         && footer_apparent_block < max_apparent
         && (!found || footer_apparent_block < best)) {
       best = footer_apparent_block;
+      best_first = first_apparent_block;
       found = true;
     }
   }
 
   if (found) {
     *next_footer_apparent = best;
+    if (next_footer_first) {
+      *next_footer_first = best_first;
+    }
   }
   return found;
+}
+
+static inline bool jpg_reassembly_next_footer_apparent(
+    CarveInfo *candidate, int64_t min_apparent, int64_t max_apparent,
+    int64_t *next_footer_apparent) {
+  return jpg_reassembly_next_footer_extent(candidate, min_apparent, max_apparent,
+                                           next_footer_apparent, NULL);
 }
 
 static inline bool jpg_reassembly_entropy_block_plausible(
@@ -9539,14 +10662,17 @@ static inline bool jpg_reassembly_icc_curve_bridge_score(
   return supported;
 }
 
-static inline bool jpg_reassembly_try_contiguous_tail_validation(
+// Keep a failed trial's diagnostic separate from the candidate's retained
+// progress. UINT64_MAX means no usable decode was performed.
+static inline bool jpg_reassembly_try_contiguous_tail_validation_with_failure(
     CarveInfo *candidate,
     bool *validates,
     uint64_t *validates_to,
     uint32_t fixed_prefix_blocks,
     uint64_t saved_num_blocks,
     uint64_t saved_length,
-    int64_t tail_start) {
+    int64_t tail_start,
+    uint64_t *failed_validates_to) {
   SearchSpec *spec;
   JPGCarveState trial_state;
   int64_t tail_limit;
@@ -9556,8 +10682,15 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
   uint64_t tail_blocks;
   uint64_t trial_validates_to = 0;
   bool trial_validates;
+  int64_t footer_first = -1;
 
+  if (failed_validates_to) {
+    *failed_validates_to = UINT64_MAX;
+  }
   if (!candidate || !candidate->b || !validates || !validates_to
+      || !scalpel_state.filemirror || !scalpel_state.search_specs
+      || candidate->needleidx < 0
+      || (uint32_t)candidate->needleidx >= scalpel_state.num_specs
       || scalpel_state.blocksize == 0 || tail_start < 0) {
     return false;
   }
@@ -9566,9 +10699,15 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
   if (saved_length >= spec->MAXIMUMSIZE) {
     return false;
   }
-  max_tail_blocks =
-      CEILDIV(spec->MAXIMUMSIZE - saved_length, scalpel_state.blocksize);
-  tail_limit = (int64_t)filemirror_apparent_blocks(scalpel_state.filemirror);
+  const uint64_t available = spec->MAXIMUMSIZE - saved_length;
+  max_tail_blocks = available / scalpel_state.blocksize
+      + (available % scalpel_state.blocksize != 0);
+  const uint64_t apparent_blocks =
+      filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (apparent_blocks > INT64_MAX || (uint64_t)tail_start >= apparent_blocks) {
+    return false;
+  }
+  tail_limit = (int64_t)apparent_blocks;
   if (max_tail_blocks < (uint64_t)(tail_limit - tail_start)) {
     tail_limit = tail_start + (int64_t)max_tail_blocks;
   }
@@ -9577,8 +10716,8 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
       && next_header < tail_limit) {
     tail_limit = next_header;
   }
-  if (!jpg_reassembly_next_footer_apparent(candidate, tail_start, tail_limit,
-                                           &next_footer)) {
+  if (!jpg_reassembly_next_footer_extent(candidate, tail_start, tail_limit,
+                                         &next_footer, &footer_first)) {
     return false;
   }
 
@@ -9592,11 +10731,20 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
   jpg_reassembly_ooo_append_range(candidate, tail_start, tail_blocks);
 
   memset(&trial_state, 0, sizeof(trial_state));
+  uint64_t resource_epoch = jpg_decoder_resource_epoch;
+  const uint64_t checkpoint_epoch = jpg_checkpoint_observed_epoch;
   trial_validates =
       jpg_reassembly_validate_direct(candidate, &trial_state,
                                      &trial_validates_to,
                                      fixed_prefix_blocks);
-  if (!trial_validates) {
+  if (resource_epoch != jpg_decoder_resource_epoch
+      || checkpoint_epoch != jpg_checkpoint_observed_epoch || !trial_validates
+      || trial_validates_to >= spec->MAXIMUMSIZE) {
+    if (failed_validates_to
+        && resource_epoch == jpg_decoder_resource_epoch
+        && checkpoint_epoch == jpg_checkpoint_observed_epoch) {
+      *failed_validates_to = trial_validates_to;
+    }
     if (jpg_reassembly_debug_candidate(candidate)) {
       lock_fprintf(stderr,
                    "[jpgdbg] contiguous_tail_failed start=%" PRId64
@@ -9608,6 +10756,18 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
                        && jpg_wrongblock_result.method
                        ? jpg_wrongblock_result.method : "none");
     }
+    jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
+                                         saved_length);
+    return false;
+  }
+
+  // Extending this early shortcut also admits decodable foreign tails without
+  // restart constraints. Leave those to the existing alternative searches.
+  const bool restart_evidence = !trial_state.is_progressive
+      && trial_state.restart_interval > 0 && jpg_mcu_result.valid
+      && jpg_mcu_result.mcu_count == jpg_mcu_result.expected_mcus
+      && jpg_mcu_result.expected_mcus > trial_state.restart_interval;
+  if (footer_first != next_footer && !restart_evidence) {
     jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
                                          saved_length);
     return false;
@@ -9634,25 +10794,598 @@ static inline bool jpg_reassembly_try_contiguous_tail_validation(
   return true;
 }
 
+static inline bool jpg_reassembly_try_contiguous_tail_validation(
+    CarveInfo *candidate,
+    bool *validates,
+    uint64_t *validates_to,
+    uint32_t fixed_prefix_blocks,
+    uint64_t saved_num_blocks,
+    uint64_t saved_length,
+    int64_t tail_start) {
+  return jpg_reassembly_try_contiguous_tail_validation_with_failure(
+      candidate, validates, validates_to, fixed_prefix_blocks,
+      saved_num_blocks, saved_length, tail_start, NULL);
+}
+
+// Restart sequence errors can expose a bad join after decoding past it.
+// A refused or interrupted decode supplies no evidence for this decision.
+static inline bool jpg_restart_trial_exposes_prefix_error(
+    uint64_t failed_validates_to, uint64_t retained_length,
+    bool restart_markers) {
+  return restart_markers && retained_length > 0
+      && failed_validates_to < retained_length
+      && jpg_wrongblock_result.detected && jpg_wrongblock_result.method
+      && (!strcmp(jpg_wrongblock_result.method, "huffman_invalid")
+          || !strcmp(jpg_wrongblock_result.method, "rst_sequence"));
+}
+
+// A change after zero padding or repeated physical blocks is a search hint,
+// not evidence that the new run belongs to this JPEG. The complete validator
+// must still check every proposed join, including any suffix rollback.
+static inline bool jpg_reassembly_tail_starts_physical_run(int64_t actual) {
+  if (actual <= 0) {
+    return false;
+  }
+  FileMirror *fm = scalpel_state.filemirror;
+  if (filemirror_actual_block_is_zero(fm, actual - 1)) {
+    return true;
+  }
+  if (actual < 2) {
+    return false;
+  }
+  const int64_t previous = filemirror_get_exemplar(fm, actual - 1);
+  return previous >= 0 && previous == filemirror_get_exemplar(fm, actual - 2)
+      && previous != filemirror_get_exemplar(fm, actual);
+}
+
+// Identify one additional join around a repeated physical run that has leaked
+// into the speculative prefix. Repetition ranks a proposal; it never validates
+// bytes or removes the original search alternatives.
+static inline bool jpg_reassembly_repeated_run_proposal(
+    CarveInfo *candidate, uint64_t blocks, uint64_t length,
+    uint32_t minimum_prefix, int64_t tail, uint64_t *keep, int64_t *after) {
+  const uint64_t bs = scalpel_state.blocksize;
+  FileMirror *fm = scalpel_state.filemirror;
+  if (!candidate || !candidate->b || !fm || !bs || !keep || !after
+      || !minimum_prefix || blocks <= minimum_prefix
+      || blocks > blockvector_get_num_blocks(candidate->b)
+      || blocks > UINT64_MAX / bs || length != blocks * bs
+      || tail < 0 || (uint64_t)tail >= filemirror_apparent_blocks(fm)) {
+    return false;
+  }
+  const uint64_t bytes = filemirror_filesize(fm);
+  const uint64_t physical = bytes / bs + (bytes % bs != 0);
+  const int64_t actual = filemirror_actual_blocknumber(fm, tail);
+  const int64_t last = blockvector_get_actual_blocknumber(candidate->b, blocks - 1);
+  if (physical > INT64_MAX || last < 0 || actual <= last
+      || (uint64_t)actual >= bytes / bs) {
+    return false;
+  }
+  const int64_t exemplar = filemirror_get_exemplar(fm, actual);
+  if (exemplar < 0) {
+    return false;
+  }
+  int64_t begin = actual, end = actual;
+  while (begin > 0 && filemirror_get_exemplar(fm, begin - 1) == exemplar) {
+    if (jpg_reassembly_checkpoint_requested()
+        || filemirror_actual_block_covered(fm, begin - 1)) {
+      return false;
+    }
+    begin--;
+  }
+  while ((uint64_t)end < bytes / bs
+         && filemirror_get_exemplar(fm, end) == exemplar) {
+    if (jpg_reassembly_checkpoint_requested()
+        || filemirror_actual_block_covered(fm, end)) {
+      return false;
+    }
+    end++;
+  }
+  if (end - begin < 2 || begin > last || (uint64_t)end >= physical
+      || filemirror_actual_block_covered(fm, end)) {
+    return false;
+  }
+  uint64_t prefix = blocks;
+  int64_t expected = last;
+  while (prefix > minimum_prefix && expected >= begin) {
+    if (jpg_reassembly_checkpoint_requested()
+        || blockvector_get_actual_blocknumber(candidate->b, prefix - 1) != expected
+        || filemirror_get_exemplar(fm, expected) != exemplar) {
+      return false;
+    }
+    prefix--;
+    expected--;
+  }
+  const int64_t next = filemirror_apparent_blocknumber(fm, end);
+  if (prefix == blocks || expected != begin - 1 || next < 0
+      || (uint64_t)next >= filemirror_apparent_blocks(fm)
+      || filemirror_actual_blocknumber(fm, next) != end
+      || blockvector_get_actual_blocknumber(candidate->b, prefix - 1) != expected) {
+    return false;
+  }
+  *keep = prefix;
+  *after = next;
+  return true;
+}
+
+// Failed or interrupted proposals leave the original candidate and diagnostic
+// state intact. The existing complete-tail validator is the sole acceptance gate.
+static inline bool jpg_reassembly_try_repeated_run_tail(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    uint32_t minimum_prefix, uint64_t blocks, uint64_t length, int64_t tail) {
+  uint64_t keep;
+  int64_t after;
+  JpgPreheaderTls tls;
+  if (!validates || !validates_to
+      || !jpg_reassembly_repeated_run_proposal(candidate, blocks, length,
+                                               minimum_prefix, tail, &keep, &after)
+      || !jpg_preheader_tls_capture(&tls)) {
+    return false;
+  }
+  const bool old_validates = *validates;
+  const uint64_t old_validates_to = *validates_to;
+  BlockVector *original = candidate->b, *proposal = NULL;
+  clone_blockvector(original, &proposal, false);
+  candidate->b = proposal;
+  if (jpg_reassembly_try_contiguous_tail_validation(candidate, validates,
+          validates_to, minimum_prefix, keep,
+          keep * scalpel_state.blocksize, after)) {
+    free_blockvector(&original);
+    return true;
+  }
+  candidate->b = original;
+  free_blockvector(&proposal);
+  *validates = old_validates;
+  *validates_to = old_validates_to;
+  jpg_preheader_tls_restore(&tls);
+  return false;
+}
+
+static inline bool jpg_reassembly_try_overlap(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to, uint32_t fixed_prefix_blocks);
+
+// Two distinct consecutive blocks duplicated elsewhere suggest a continuation,
+// not acceptance. Bind completed rejections to the bytes and physical layout;
+// use a private proposal so a refused or interrupted decode cannot change its owner.
+static inline bool jpg_reassembly_try_overlap(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to, uint32_t fixed_prefix_blocks) {
+  FileMirror *fm = scalpel_state.filemirror;
+  const uint64_t bs = scalpel_state.blocksize;
+  if (!candidate || !candidate->b || !search || !validates || !validates_to
+      || !fm || !bs || candidate->needleidx < 0
+      || (uint32_t)candidate->needleidx >= scalpel_state.num_specs
+      || jpg_reassembly_checkpoint_requested()) {
+    return false;
+  }
+  const uint64_t count = blockvector_get_num_blocks(candidate->b);
+  const uint64_t length = blockvector_get_data_length(candidate->b);
+  const uint64_t maximum = scalpel_state.search_specs[candidate->needleidx].MAXIMUMSIZE;
+  if (count < (uint64_t)fixed_prefix_blocks + 2 || length / bs != count
+      || length % bs || length >= maximum || length > SIZE_MAX) {
+    return false;
+  }
+  const int64_t a = blockvector_get_actual_blocknumber(candidate->b, count - 2);
+  const int64_t b = blockvector_get_actual_blocknumber(candidate->b, count - 1);
+  const int64_t x = a >= 0 ? filemirror_get_exemplar(fm, a) : -1;
+  const int64_t y = b >= 0 ? filemirror_get_exemplar(fm, b) : -1;
+  if (a < 0 || b <= 0 || a != b - 1 || x < 0 || y <= 0 || x != y - 1
+      || x == a || y == INT64_MAX || !filemirror_filesize(fm)
+      || (uint64_t)(y + 1) > (filemirror_filesize(fm) - 1) / bs) {
+    return false;
+  }
+  const int64_t tail = filemirror_apparent_blocknumber(fm, y + 1);
+  const uint64_t apparent = filemirror_apparent_blocks(fm);
+  if (tail < 0 || apparent > INT64_MAX || (uint64_t)tail >= apparent) {
+    return false;
+  }
+  const uint64_t capacity = CEILDIV(maximum - length, bs);
+  int64_t limit = (int64_t)apparent;
+  if (capacity < (uint64_t)(limit - tail)) {
+    limit = tail + (int64_t)capacity;
+  }
+  int64_t header = -1, footer = -1, footer_first = -1;
+  if (jpg_reassembly_next_header_apparent(candidate, tail + 1, &header)
+      && header < limit) {
+    limit = header;
+  }
+  if (!jpg_reassembly_next_footer_extent(candidate, tail, limit, &footer, &footer_first)
+      || !jpg_reassembly_ooo_range_available(candidate, tail,
+                                            (uint64_t)(footer - tail + 1), -1, 0)) {
+    return false;
+  }
+  uint64_t identity[8], materialized = 0;
+  if (!jpg_bridge_file_identity(identity)) {
+    return false;
+  }
+  const char *data = jpg_reassembly_materialize_candidate(candidate, &materialized);
+  if (!data || materialized < length) {
+    return false;
+  }
+  XXH3_state_t hash;
+  XXH3_128bits_reset(&hash);
+  XXH3_128bits_update(&hash, identity, sizeof(identity));
+  const uint64_t fields[] = {bs, length, maximum, count, fixed_prefix_blocks,
+      (uint64_t)(footer - tail + 1), (uint64_t)(footer_first - tail)};
+  XXH3_128bits_update(&hash, fields, sizeof(fields));
+  XXH3_128bits_update(&hash, data, (size_t)length);
+  for (uint64_t n = 0; n < count; n++) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return false;
+    }
+    const int64_t actual = blockvector_get_actual_blocknumber(candidate->b, n);
+    XXH3_128bits_update(&hash, &actual, sizeof(actual));
+  }
+  for (int64_t n = tail; n <= footer; n++) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return false;
+    }
+    const int64_t actual = filemirror_actual_blocknumber(fm, n);
+    XXH3_128bits_update(&hash, &actual, sizeof(actual));
+  }
+  const XXH128_hash_t signature = XXH3_128bits_digest(&hash);
+  if (XXH128_isEqual(signature, search->overlap)) {
+    return false;
+  }
+  JpgPreheaderTls tls;
+  if (!jpg_preheader_tls_capture(&tls)) {
+    return false;
+  }
+  BlockVector *original = candidate->b, *proposal = NULL;
+  clone_blockvector(original, &proposal, false);
+  candidate->b = proposal;
+  const uint64_t resource = jpg_decoder_resource_epoch;
+  const uint64_t interrupted = jpg_checkpoint_observed_epoch;
+  uint64_t failed_to = UINT64_MAX;
+  if (jpg_reassembly_try_contiguous_tail_validation_with_failure(candidate,
+          validates, validates_to, fixed_prefix_blocks, count, length, tail, &failed_to)) {
+    free_blockvector(&original);
+    jpg_reassembly_debug_dump("overlap_validated", candidate, tail, *validates_to);
+    return true;
+  }
+  candidate->b = original;
+  free_blockvector(&proposal);
+  jpg_preheader_tls_restore(&tls);
+  if (failed_to != UINT64_MAX && resource == jpg_decoder_resource_epoch
+      && interrupted == jpg_checkpoint_observed_epoch) {
+    search->overlap = signature;
+  }
+  return false;
+}
+
+// Try one complete physical-span proposal with repeated runs omitted. Repeated
+// bytes are only a search hint: unchanged alternatives and the original prefix
+// remain available unless the complete JPEG validator accepts the proposal.
+// Completed negative trials survive restore; interrupted construction does not
+// count as a completed trial and leaves the original candidate untouched.
+static inline bool jpg_reassembly_try_repeated_span(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to) {
+  FileMirror *fm = scalpel_state.filemirror;
+  const uint64_t bs = scalpel_state.blocksize;
+  if (!candidate || !candidate->b || !search || !validates || !validates_to
+      || !fm || !bs || candidate->needleidx < 0
+      || (uint32_t)candidate->needleidx >= scalpel_state.num_specs
+      || !blockvector_get_num_blocks(candidate->b)
+      || jpg_reassembly_checkpoint_requested()) {
+    return false;
+  }
+  const uint64_t bytes = filemirror_filesize(fm);
+  const int64_t first = blockvector_get_actual_blocknumber(candidate->b, 0);
+  if (first < 0 || (uint64_t)first >= bytes / bs) {
+    return false;
+  }
+  uint64_t length;
+  char *data = jpg_reassembly_materialize_candidate(candidate, &length);
+  JpgValidationContext header = {0};
+  header.data = (const uint8_t *)data;
+  header.length = length;
+  (void)jpg_validate_structure(&header);
+  if (!header.have_sof || !header.entropy_start || header.entropy_start > length
+      || header.is_progressive || header.precision != 8) {
+    return false;
+  }
+  const uint64_t prefix = CEILDIV(header.entropy_start, bs);
+  if (!prefix || prefix > UINT32_MAX
+      || prefix > blockvector_get_num_blocks(candidate->b)
+      || prefix > bytes / bs - (uint64_t)first) {
+    return false;
+  }
+  for (uint64_t n = 0; n < prefix; n++) {
+    if (jpg_reassembly_checkpoint_requested()
+        || blockvector_get_actual_blocknumber(candidate->b, n) != first + (int64_t)n) {
+      return false;
+    }
+  }
+  SearchSpec *spec = &scalpel_state.search_specs[candidate->needleidx];
+  const uint64_t start = (uint64_t)first * bs;
+  uint64_t limit = bytes;
+  if (spec->MAXIMUMSIZE < limit - start) {
+    limit = start + spec->MAXIMUMSIZE;
+  }
+  for (uint64_t n = 0; n < spec->offsets.numheaders; n++) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return false;
+    }
+    const uint64_t offset = spec->offsets.headers[n];
+    if (offset > start && offset < limit) {
+      limit = offset;
+    }
+  }
+  uint64_t footer = UINT64_MAX;
+  for (uint64_t n = 0; n < spec->offsets.numfooters; n++) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return false;
+    }
+    const uint64_t offset = spec->offsets.footers[n];
+    if (offset >= start + header.entropy_start && offset < limit
+        && limit - offset >= 2 && offset < footer) {
+      // An EOI inside a repeated run that this proposal would omit cannot
+      // terminate the proposal. The ordinary search still considers it.
+      if (offset / bs >= INT64_MAX) {
+        return false;
+      }
+      const int64_t block = (int64_t)(offset / bs);
+      bool repeated = false;
+      if ((uint64_t)block >= (uint64_t)first + prefix) {
+        const bool zero = filemirror_actual_block_is_zero(fm, block);
+        const int64_t exemplar = filemirror_get_exemplar(fm, block);
+        for (int32_t step = -1; step <= 1; step += 2) {
+          const int64_t neighbor = block + step;
+          if (neighbor >= first + (int64_t)prefix
+              && (uint64_t)neighbor < limit / bs
+              && ((zero && filemirror_actual_block_is_zero(fm, neighbor))
+                  || (!zero && exemplar >= 0
+                      && filemirror_get_exemplar(fm, neighbor) == exemplar))) {
+            repeated = true;
+          }
+        }
+      }
+      if (repeated) {
+        continue;
+      }
+      footer = offset;
+    }
+  }
+  if (footer == UINT64_MAX || (footer + 1) / bs >= INT64_MAX) {
+    return false;
+  }
+  const uint64_t binding[] = {bytes, bs, start, footer, spec->MAXIMUMSIZE,
+      header.entropy_start, XXH3_64bits(data, header.entropy_start)};
+  const XXH128_hash_t signature = XXH3_128bits(binding, sizeof(binding));
+  if (XXH128_isEqual(signature, search->repeated_span)) {
+    return false;
+  }
+  const int64_t last = (int64_t)((footer + 1) / bs);
+  const int64_t entropy_end = (int64_t)(footer / bs);
+  const uint64_t span = (uint64_t)(last - first) + 1;
+  if (span > SIZE_MAX / bs || span > SIZE_MAX / sizeof(int64_t)) {
+    return false;
+  }
+  JpgPreheaderTls tls;
+  if (!jpg_preheader_tls_capture(&tls)) {
+    return false;
+  }
+  BlockVector *original = candidate->b, *proposal = NULL;
+  init_blockvector(fm, &proposal, span, false);
+  uint64_t kept = 0, removed = 0;
+  bool complete_trial = false, accepted = false;
+  for (int64_t current = first; current <= last;) {
+    if (jpg_reassembly_checkpoint_requested()
+        || filemirror_actual_block_covered(fm, current)) {
+      goto repeated_span_done;
+    }
+    int64_t after = current + 1;
+    if ((uint64_t)(current - first) >= prefix && after < entropy_end) {
+      const bool zero = filemirror_actual_block_is_zero(fm, current);
+      const int64_t exemplar = filemirror_get_exemplar(fm, current);
+      while (after < entropy_end
+             && ((zero && filemirror_actual_block_is_zero(fm, after))
+                 || (!zero && exemplar >= 0
+                     && filemirror_get_exemplar(fm, after) == exemplar))) {
+        if (jpg_reassembly_checkpoint_requested()
+            || filemirror_actual_block_covered(fm, after)) {
+          goto repeated_span_done;
+        }
+        after++;
+      }
+    }
+    if (after - current >= 2) {
+      removed += (uint64_t)(after - current);
+    } else {
+      const int64_t apparent = filemirror_apparent_blocknumber(fm, current);
+      if (apparent < 0 || (uint64_t)apparent >= filemirror_apparent_blocks(fm)
+          || filemirror_actual_blocknumber(fm, apparent) != current
+          || filemirror_get_blocktype(fm, current, candidate->needleidx)
+                 == BLOCK_CONFIDENCE_INVALID) {
+        goto repeated_span_done;
+      }
+      blockvector_set_apparent_blocknumber(proposal, kept++, apparent);
+    }
+    current = after;
+  }
+  if (!removed) {
+    complete_trial = true;
+    goto repeated_span_done;
+  }
+  resize_blockvector(proposal, kept);
+  const uint64_t proposal_length = footer + 2 - start - removed * bs;
+  blockvector_set_data_length(proposal, proposal_length);
+  inflate_blockvector(proposal);
+  candidate->b = proposal;
+  JPGCarveState state = {0};
+  uint64_t to = 0;
+  const uint64_t resource = jpg_decoder_resource_epoch;
+  const uint64_t interrupted = jpg_checkpoint_observed_epoch;
+  accepted = jpg_reassembly_validate_direct(candidate, &state, &to, (uint32_t)prefix);
+  complete_trial = resource == jpg_decoder_resource_epoch
+      && interrupted == jpg_checkpoint_observed_epoch;
+  accepted = accepted && complete_trial && to + 1 == proposal_length;
+  if (accepted) {
+    *validates = true;
+    *validates_to = to;
+    candidate->best_validates_to = to;
+    candidate->newblock = last;
+    if (state.valid) {
+      jpg_put_decoder_state(candidate->carvehashkey, &state);
+    }
+    free_blockvector(&original);
+    jpg_reassembly_debug_dump("repeated_span_validated", candidate, first, to);
+    return true;
+  }
+
+repeated_span_done:
+  candidate->b = original;
+  free_blockvector(&proposal);
+  jpg_preheader_tls_restore(&tls);
+  if (complete_trial) {
+    search->repeated_span = signature;
+  }
+  return false;
+}
+
+static inline bool jpg_tail_failure_requires_rollback(
+    uint64_t failed_validates_to, uint64_t retained_length,
+    bool restart_markers, bool earlier_prefix_error) {
+  if (failed_validates_to == UINT64_MAX || !retained_length
+      || !jpg_wrongblock_result.detected || !jpg_wrongblock_result.method) {
+    return false;
+  }
+  return (failed_validates_to < retained_length - 1
+          && strcmp(jpg_wrongblock_result.method, "huffman_trailing_data") == 0)
+      || jpg_restart_trial_exposes_prefix_error(
+             failed_validates_to, retained_length, restart_markers)
+      || (restart_markers && earlier_prefix_error
+          && strcmp(jpg_wrongblock_result.method, "huffman_invalid") == 0)
+      || (restart_markers
+          && strcmp(jpg_wrongblock_result.method, "rst_sequence") == 0);
+}
+
+// Bind completed negative trials to their source bytes, mappings and limits.
+// Reservations only rank guesses; they do not invalidate completed decodes.
+static inline bool jpg_suffix_rollback_signature(
+    CarveInfo *candidate, uint32_t minimum_prefix_blocks,
+    uint64_t saved_num_blocks, uint64_t saved_length, int64_t tail_start,
+    uint64_t *signature) {
+  const uint64_t bs = scalpel_state.blocksize;
+  if (!candidate || !candidate->b || !signature || bs == 0
+      || !scalpel_state.filemirror || !scalpel_state.search_specs
+      || candidate->needleidx < 0
+      || (uint32_t)candidate->needleidx >= scalpel_state.num_specs
+      || minimum_prefix_blocks == 0 || saved_num_blocks <= minimum_prefix_blocks
+      || saved_num_blocks > UINT64_MAX / bs || saved_length == 0
+      || saved_length > saved_num_blocks * bs
+      || saved_num_blocks > blockvector_get_num_blocks(candidate->b)
+      || saved_length > blockvector_get_data_length(candidate->b)) {
+    return false;
+  }
+  const uint64_t image_blocks = filemirror_apparent_blocks(scalpel_state.filemirror);
+  const uint64_t image_bytes = filemirror_filesize(scalpel_state.filemirror);
+  const uint64_t physical_blocks = image_bytes / bs + (image_bytes % bs != 0);
+  if (image_blocks > INT64_MAX || tail_start < 0
+      || (uint64_t)tail_start >= image_blocks) {
+    return false;
+  }
+  const SearchSpec *spec = &scalpel_state.search_specs[candidate->needleidx];
+  uint64_t minimum_length = (uint64_t)minimum_prefix_blocks * bs;
+  if (minimum_length > saved_length) {
+    minimum_length = saved_length;
+  }
+  if (minimum_length >= spec->MAXIMUMSIZE) {
+    return false;
+  }
+  const uint64_t remaining = spec->MAXIMUMSIZE - minimum_length;
+  const uint64_t maximum_tail = remaining / bs + (remaining % bs != 0);
+  int64_t limit = (int64_t)image_blocks;
+  int64_t next_header = -1;
+  int64_t footer = -1;
+  if (maximum_tail < (uint64_t)(limit - tail_start)) {
+    limit = tail_start + (int64_t)maximum_tail;
+  }
+  if (jpg_reassembly_next_header_apparent(candidate, tail_start + 1, &next_header)
+      && next_header < limit) {
+    limit = next_header;
+  }
+  if (!jpg_reassembly_next_footer_apparent(candidate, tail_start, limit, &footer)) {
+    return false;
+  }
+  const uint64_t parameters[] = {bs, minimum_prefix_blocks, saved_num_blocks,
+      saved_length, spec->MAXIMUMSIZE, candidate->needleidx,
+      (uint64_t)tail_start, (uint64_t)footer};
+  uint64_t hash = XXH3_64bits(parameters, sizeof(parameters));
+  for (uint32_t region = 0; region < 2; region++) {
+    const uint64_t count = region == 0 ? saved_num_blocks
+        : (uint64_t)(footer - tail_start) + 1;
+    uint64_t remaining_prefix = saved_length;
+    for (uint64_t i = 0; i < count; i++) {
+      if (jpg_reassembly_checkpoint_requested()) {
+        return false;
+      }
+      const int64_t apparent = region == 0
+          ? blockvector_get_apparent_blocknumber(candidate->b, i)
+          : tail_start + (int64_t)i;
+      if (apparent < 0 || (uint64_t)apparent >= image_blocks) {
+        return false;
+      }
+      const int64_t actual = filemirror_actual_blocknumber(
+          scalpel_state.filemirror, apparent);
+      if (actual < 0 || (uint64_t)actual >= physical_blocks
+          || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+          || (region == 0
+              && actual != blockvector_get_actual_blocknumber(candidate->b, i))
+          || (region == 1
+              && filemirror_get_blocktype(scalpel_state.filemirror, actual,
+                    candidate->needleidx) == BLOCK_CONFIDENCE_INVALID)) {
+        return false;
+      }
+      uint64_t available = 0;
+      const char *bytes = filemirror_actual_block_data_pointer(
+          scalpel_state.filemirror, actual, &available);
+      uint64_t take = region == 0 && remaining_prefix < bs ? remaining_prefix : bs;
+      if (region == 1 && available < take) {
+        take = available;
+      }
+      if (!bytes || available < take || (region == 1 && take == 0)) {
+        return false;
+      }
+      hash = XXH3_64bits_withSeed(&apparent, sizeof(apparent), hash);
+      hash = XXH3_64bits_withSeed(&actual, sizeof(actual), hash);
+      hash = XXH3_64bits_withSeed(&take, sizeof(take), hash);
+      hash = XXH3_64bits_withSeed(bytes, take, hash);
+      if (region == 0) {
+        remaining_prefix -= take;
+      }
+    }
+  }
+  *signature = hash;
+  return true;
+}
+
 // A permissive entropy decoder can consume blocks from another JPEG before a
 // later hard failure exposes the substitution. Rebuild a hypothesis on a
 // clone, progressively removing that speculative suffix, and retain it only
 // when the complete JPEG validator proves the replacement tail.
-static inline bool jpg_reassembly_try_suffix_rollback_tail_validation(
+static inline bool jpg_reassembly_try_suffix_rollback_tail_with_progress(
     CarveInfo *candidate,
     bool *validates,
     uint64_t *validates_to,
     uint32_t minimum_prefix_blocks,
     uint64_t saved_num_blocks,
     uint64_t saved_length,
-    int64_t tail_start) {
+    int64_t tail_start,
+    JPGSuffixRollbackProgress *progress) {
   BlockVector *original;
   BlockVector *hypothesis = NULL;
   uint64_t maximum_rollback;
+  uint64_t first_rollback = 1;
 
   if (!candidate || !candidate->b || !validates || !validates_to
       || scalpel_state.blocksize == 0 || tail_start < 0
-      || saved_num_blocks < 2) {
+      || !scalpel_state.filemirror
+      || (uint64_t)tail_start >= filemirror_apparent_blocks(scalpel_state.filemirror)
+      || saved_num_blocks < 2
+      || saved_num_blocks > UINT64_MAX / scalpel_state.blocksize) {
     return false;
   }
   if (minimum_prefix_blocks == 0) {
@@ -9662,12 +11395,41 @@ static inline bool jpg_reassembly_try_suffix_rollback_tail_validation(
     return false;
   }
 
-  original = candidate->b;
   maximum_rollback = saved_num_blocks - minimum_prefix_blocks;
+  if (progress) {
+    const int64_t actual = filemirror_actual_blocknumber(
+        scalpel_state.filemirror, tail_start);
+    // Retain the intent even if checkpointing interrupts identity collection.
+    if (!progress->active || progress->tail_actual != actual
+        || progress->minimum_prefix_blocks != minimum_prefix_blocks) {
+      memset(progress, 0, sizeof(*progress));
+      progress->active = true;
+      progress->minimum_prefix_blocks = minimum_prefix_blocks;
+      progress->tail_actual = actual;
+    }
+    uint64_t signature;
+    if (!jpg_suffix_rollback_signature(candidate, minimum_prefix_blocks,
+            saved_num_blocks, saved_length, tail_start, &signature)) {
+      if (!jpg_reassembly_checkpoint_requested()) {
+        memset(progress, 0, sizeof(*progress));
+      }
+      return false;
+    }
+    if (progress->signature != signature || progress->next_rollback == 0
+        || progress->next_rollback > maximum_rollback + 1) {
+      progress->signature = signature;
+      progress->next_rollback = 1;
+    }
+    first_rollback = progress->next_rollback;
+    if (first_rollback > maximum_rollback) {
+      return false;
+    }
+  }
+  original = candidate->b;
   clone_blockvector(original, &hypothesis, false);
   candidate->b = hypothesis;
 
-  for (uint64_t rollback = 1; rollback <= maximum_rollback; rollback++) {
+  for (uint64_t rollback = first_rollback; rollback <= maximum_rollback; rollback++) {
     uint64_t trial_blocks = saved_num_blocks - rollback;
     uint64_t trial_length = trial_blocks * (uint64_t)scalpel_state.blocksize;
 
@@ -9677,17 +11439,76 @@ static inline bool jpg_reassembly_try_suffix_rollback_tail_validation(
     if (trial_length > saved_length) {
       trial_length = saved_length;
     }
+    const uint64_t resource_epoch = jpg_decoder_resource_epoch;
     if (jpg_reassembly_try_contiguous_tail_validation(
             candidate, validates, validates_to, minimum_prefix_blocks,
             trial_blocks, trial_length, tail_start)) {
+      if (progress) {
+        memset(progress, 0, sizeof(*progress));
+      }
       free_blockvector(&original);
       return true;
+    }
+    if (jpg_reassembly_checkpoint_requested()
+        || resource_epoch != jpg_decoder_resource_epoch) {
+      break;
+    }
+    if (progress) {
+      progress->next_rollback = rollback + 1;
     }
   }
 
   candidate->b = original;
   free_blockvector(&hypothesis);
   return false;
+}
+
+// Resume pending trials before ordinary validation can trim their source.
+static inline bool jpg_suffix_rollback_pending(
+    const JPGForwardScanProgress *progress) {
+  const JPGSuffixRollbackProgress *rollback = &progress->suffix_rollback;
+  return progress->active && rollback->active
+      && rollback->minimum_prefix_blocks > 0
+      && rollback->minimum_prefix_blocks < progress->source_blocks
+      && rollback->next_rollback
+             <= progress->source_blocks - rollback->minimum_prefix_blocks;
+}
+
+static inline bool jpg_reassembly_resume_suffix_rollback(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    JPGForwardScanProgress *progress) {
+  if (!candidate || !candidate->b || !progress || !progress->active
+      || !progress->suffix_rollback.active || !scalpel_state.blocksize) {
+    return false;
+  }
+  JPGSuffixRollbackProgress *rollback = &progress->suffix_rollback;
+  const uint64_t blocks = blockvector_get_num_blocks(candidate->b);
+  const uint64_t length = blockvector_get_data_length(candidate->b);
+  const uint64_t image_bytes = filemirror_filesize(scalpel_state.filemirror);
+  const uint64_t physical_blocks = image_bytes / scalpel_state.blocksize
+      + (image_bytes % scalpel_state.blocksize != 0);
+  const int64_t tail = rollback->tail_actual >= 0
+      && (uint64_t)rollback->tail_actual < physical_blocks
+      ? filemirror_apparent_blocknumber(scalpel_state.filemirror,
+                                        rollback->tail_actual) : -1;
+  if (tail < 0 || !rollback->minimum_prefix_blocks
+      || rollback->minimum_prefix_blocks >= blocks
+      || !jpg_forward_source_matches(candidate, progress, blocks, length)) {
+    memset(rollback, 0, sizeof(*rollback));
+    return false;
+  }
+  return jpg_reassembly_try_suffix_rollback_tail_with_progress(
+      candidate, validates, validates_to, rollback->minimum_prefix_blocks,
+      blocks, length, tail, rollback);
+}
+
+static inline bool jpg_reassembly_try_suffix_rollback_tail_validation(
+    CarveInfo *candidate, bool *validates, uint64_t *validates_to,
+    uint32_t minimum_prefix_blocks, uint64_t saved_num_blocks,
+    uint64_t saved_length, int64_t tail_start) {
+  return jpg_reassembly_try_suffix_rollback_tail_with_progress(
+      candidate, validates, validates_to, minimum_prefix_blocks,
+      saved_num_blocks, saved_length, tail_start, NULL);
 }
 
 static inline bool jpg_run_order_boundary_better(
@@ -10165,6 +11986,8 @@ static inline bool jpg_reassembly_attach_contiguous_eoi(
   int64_t next_header = -1;
   int64_t next_footer = -1;
   uint64_t append_blocks;
+  uint64_t maximum_length;
+  uint64_t maximum_blocks;
   uint64_t materialized_length = 0;
   char *materialized;
 
@@ -10175,11 +11998,22 @@ static inline bool jpg_reassembly_attach_contiguous_eoi(
 
   saved_blocks = blockvector_get_num_blocks(candidate->b);
   saved_length = blockvector_get_data_length(candidate->b);
+  maximum_length = scalpel_state.search_specs[candidate->needleidx].MAXIMUMSIZE;
+  maximum_blocks = maximum_length / scalpel_state.blocksize
+                   + (maximum_length % scalpel_state.blocksize != 0);
+  if (saved_length >= maximum_length || saved_blocks >= maximum_blocks) {
+    return false;
+  }
   tail_apparent = blockvector_get_apparent_blocknumber(
       candidate->b, saved_blocks - 1);
   limit = (int64_t)filemirror_apparent_blocks(scalpel_state.filemirror);
   if (tail_apparent < 0 || tail_apparent + 1 >= limit) {
     return false;
+  }
+  // Bound materialization before searching for a footer. The final block may
+  // contain padding, so check the exact EOI byte against the ceiling below.
+  if ((uint64_t)(limit - tail_apparent - 1) > maximum_blocks - saved_blocks) {
+    limit = tail_apparent + 1 + (int64_t)(maximum_blocks - saved_blocks);
   }
   if (jpg_reassembly_next_header_apparent(candidate, tail_apparent + 1,
                                           &next_header)
@@ -10203,6 +12037,7 @@ static inline bool jpg_reassembly_attach_contiguous_eoi(
   *source_length = jpg_reassembly_last_eoi_length(materialized,
                                                   materialized_length);
   if (*source_length <= saved_length
+      || *source_length > maximum_length
       || materialized_length - *source_length
              >= scalpel_state.blocksize) {
     jpg_reassembly_ooo_restore_candidate(candidate, saved_blocks,
@@ -11218,6 +13053,8 @@ static inline bool jpg_reassembly_try_pending_hidden_rollback(
 // A terminal fragment can precede its JPEG header physically. Probe possible
 // starts of each such EOI-anchored run from the saved baseline entropy state;
 // only a run that resumes cleanly and completes through the real EOI is kept.
+#include "jpg-preheader-impl.h"
+
 static inline bool jpg_reassembly_try_preheader_tail_validation(
     CarveInfo *candidate,
     const JPGCarveState *prefix_state,
@@ -11227,138 +13064,16 @@ static inline bool jpg_reassembly_try_preheader_tail_validation(
     uint64_t saved_num_blocks,
     uint64_t saved_length,
     uint64_t maximum_start_trials) {
-  uint64_t start_trials = 0;
-
-  if (!candidate || !candidate->b || !prefix_state || !validates
-      || !validates_to || !prefix_state->valid
-      || prefix_state->is_progressive
-      || !prefix_state->huff_checkpoint.valid
-      || saved_num_blocks == 0 || scalpel_state.blocksize == 0) {
-    return false;
-  }
-
-  const int64_t first_apparent = blockvector_get_apparent_blocknumber(
-      candidate->b, 0);
-  const int64_t apparent_blocks = (int64_t)filemirror_apparent_blocks(
-      scalpel_state.filemirror);
-  SearchSpec *spec = &scalpel_state.search_specs[candidate->needleidx];
-
-  if (jpg_reassembly_debug_candidate(candidate)) {
-    lock_fprintf(stderr,
-                 "[jpgdbg] preheader_tail begin blocks=%" PRIu64
-                 " length=%" PRIu64 " first=%" PRId64
-                 " footers=%" PRIu64 " huffman=%d\n",
-                 saved_num_blocks, saved_length, first_apparent,
-                 spec->offsets.numfooters,
-                 prefix_state->huff_checkpoint.valid ? 1 : 0);
-  }
-
-  if (first_apparent <= 0 || apparent_blocks <= 0
-      || saved_length >= spec->MAXIMUMSIZE) {
-    return false;
-  }
-
-  uint64_t maximum_tail_blocks = CEILDIV(
-      spec->MAXIMUMSIZE - saved_length, scalpel_state.blocksize);
-
-  for (uint64_t footer_cursor = spec->offsets.numfooters;
-       footer_cursor > 0; footer_cursor--) {
-    const uint64_t footer_index = footer_cursor - 1;
-    const int64_t footer_actual = (int64_t)(
-        spec->offsets.footers[footer_index] / scalpel_state.blocksize);
-    const int64_t footer_apparent = filemirror_apparent_blocknumber(
-        scalpel_state.filemirror, footer_actual);
-
-    if (footer_actual < 0 || footer_apparent < 0
-        || footer_apparent >= first_apparent
-        || jpg_reassembly_apparent_in_blockvector_strict(
-               candidate->b, footer_apparent)) {
-      continue;
-    }
-
-    int64_t first_start = footer_apparent
-                          - (int64_t)maximum_tail_blocks + 1;
-
-    if (first_start < 0) {
-      first_start = 0;
-    }
-    for (uint64_t header_index = 0;
-         header_index < spec->offsets.numheaders; header_index++) {
-      int64_t header_apparent = -1;
-
-      if (jpg_reassembly_header_anchor_apparent(
-              candidate, header_index, &header_apparent)
-          && header_apparent >= first_start
-          && header_apparent < footer_apparent) {
-        first_start = header_apparent + 1;
-      }
-    }
-
-    for (int64_t tail_start = footer_apparent;
-         tail_start >= first_start; tail_start--) {
-      if (maximum_start_trials > 0
-          && start_trials >= maximum_start_trials) {
-        jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                             saved_length);
-        return false;
-      }
-      start_trials++;
-      if (jpg_reassembly_checkpoint_requested()) {
-        jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                             saved_length);
-        return false;
-      }
-
-      uint64_t probe_blocks = (uint64_t)(footer_apparent - tail_start + 1);
-
-      if (probe_blocks > JPG_REASSEMBLY_PROBE_MAX_CHAIN) {
-        probe_blocks = JPG_REASSEMBLY_PROBE_MAX_CHAIN;
-      }
-      if (!jpg_reassembly_ooo_range_available(
-              candidate, tail_start, probe_blocks, -1, 0)
-          || jpg_reassembly_ooo_range_has_zero(tail_start, probe_blocks)) {
-        continue;
-      }
-
-      JpgReassemblyEntropyProbe probe;
-
-      memset(&probe, 0, sizeof(probe));
-      const bool probed = jpg_reassembly_probe_baseline_entropy(
-          candidate, prefix_state, saved_num_blocks, saved_length,
-          tail_start, probe_blocks, -1, 0, &probe);
-
-      if (jpg_reassembly_debug_candidate(candidate)
-          && (tail_start == first_start
-              || (probed && probe.supported && probe.clean))) {
-        lock_fprintf(stderr,
-                     "[jpgdbg] preheader_tail probe start=%" PRId64
-                     " footer=%" PRId64 " blocks=%" PRIu64
-                     " probed=%d supported=%d clean=%d reaches=%d"
-                     " frontier=%" PRIu64 " failure=%d\n",
-                     tail_start, footer_apparent, probe_blocks,
-                     probed ? 1 : 0, probe.supported ? 1 : 0,
-                     probe.clean ? 1 : 0,
-                     probe.reaches_probe_end ? 1 : 0,
-                     probe.frontier, probe.failure);
-      }
-      if (!probed || !probe.supported || !probe.clean
-          || !probe.reaches_probe_end) {
-        continue;
-      }
-
-      if (jpg_reassembly_try_contiguous_tail_validation(
-              candidate, validates, validates_to, fixed_prefix_blocks,
-              saved_num_blocks, saved_length, tail_start)
-          && *validates && !jpg_wrongblock_result.detected) {
-        return true;
-      }
-      jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                           saved_length);
-      *validates = false;
-    }
-  }
-
-  return false;
+  jpg_preheader_result = JPG_PREHEADER_INVALID;
+  if (!candidate || !jpg_active_retry_search
+      || candidate->carvehashkey != jpg_active_retry_key) { return false; }
+  jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks, saved_length);
+  jpg_preheader_result = jpg_preheader_resume(candidate, prefix_state,
+      fixed_prefix_blocks, JPG_PREHEADER_TAIL, -1, maximum_start_trials,
+      &jpg_active_retry_search->preheader, validates, validates_to);
+  return jpg_preheader_result == JPG_PREHEADER_COMPLETE && *validates
+      && jpg_active_retry_search->preheader.active
+      && jpg_active_retry_search->preheader.phase == JPG_PREHEADER_READY;
 }
 
 static inline bool jpg_reassembly_try_bridge_tail_validation(
@@ -11785,119 +13500,16 @@ static inline bool jpg_reassembly_try_preheader_two_run_validation(
     uint64_t saved_num_blocks,
     uint64_t saved_length,
     int64_t selected_moved_start) {
-  int64_t first_apparent;
-  int64_t search_start;
-  int64_t search_floor;
-
-  if (!candidate || !candidate->b || !prefix_state || !validates
-      || !validates_to || !prefix_state->valid
-      || prefix_state->is_progressive
-      || !prefix_state->huff_checkpoint.valid
-      || saved_num_blocks == 0 || scalpel_state.blocksize == 0) {
-    return false;
-  }
-
-  first_apparent = blockvector_get_apparent_blocknumber(candidate->b, 0);
-  if (first_apparent <= 0) {
-    return false;
-  }
-  if (selected_moved_start >= 0) {
-    if (selected_moved_start >= first_apparent) {
-      return false;
-    }
-    search_start = selected_moved_start;
-    search_floor = selected_moved_start;
-  }
-  else {
-    search_start = first_apparent - 1;
-    search_floor =
-        first_apparent - JPG_REASS_OOO_PRIORITY_BACKSCAN_BLOCKS;
-    if (search_floor < 0) {
-      search_floor = 0;
-    }
-  }
-
-  for (int64_t moved_start = search_start;
-       moved_start >= search_floor; moved_start--) {
-    uint64_t max_run_len = JPG_REASS_OOO_MAX_RUN;
-
-    if (jpg_reassembly_checkpoint_requested()) {
-      jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                           saved_length);
-      return false;
-    }
-    if (!jpg_reassembly_bridge_candidate_plausible(moved_start, false)) {
-      continue;
-    }
-    if ((uint64_t)(first_apparent - moved_start) < max_run_len) {
-      max_run_len = (uint64_t)(first_apparent - moved_start);
-    }
-
-    for (uint64_t run_len = max_run_len; run_len > 0; run_len--) {
-      JpgReassemblyEntropyProbe probe;
-      JPGCarveState trial_state;
-      uint64_t trial_validates_to = 0;
-      uint64_t trial_num_blocks;
-      uint64_t trial_length;
-      bool trial_validates;
-
-      if (jpg_reassembly_checkpoint_requested()) {
-        jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                             saved_length);
-        return false;
-      }
-      if (!jpg_reassembly_ooo_range_available(candidate, moved_start,
-                                              run_len, -1, 0)
-          || jpg_reassembly_ooo_range_has_zero(moved_start, run_len)) {
-        continue;
-      }
-      memset(&probe, 0, sizeof(probe));
-      if (!jpg_reassembly_probe_baseline_entropy(
-              candidate, prefix_state, saved_num_blocks, saved_length,
-              moved_start, run_len, -1, 0, &probe)
-          || !probe.supported || !probe.clean
-          || !probe.reaches_probe_end) {
-        continue;
-      }
-
-      jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                           saved_length);
-      jpg_reassembly_ooo_append_range(candidate, moved_start, run_len);
-      trial_num_blocks = blockvector_get_num_blocks(candidate->b);
-      trial_length = blockvector_get_data_length(candidate->b);
-      memcpy(&trial_state, prefix_state, sizeof(trial_state));
-      trial_validates = jpg_reassembly_validate_direct(
-          candidate, &trial_state, &trial_validates_to,
-          fixed_prefix_blocks);
-      if (trial_validates) {
-        *validates = true;
-        *validates_to = trial_validates_to;
-        blockvector_set_data_length(candidate->b, trial_validates_to + 1);
-        resize_blockvector(candidate->b,
-                           CEILDIV(trial_validates_to + 1,
-                                   scalpel_state.blocksize));
-        candidate->best_validates_to = trial_validates_to;
-        jpg_put_decoder_state(candidate->carvehashkey, &trial_state);
-        return true;
-      }
-      if (trial_state.valid && trial_state.huff_checkpoint.valid
-          && jpg_reassembly_try_preheader_tail_validation(
-                 candidate, &trial_state, validates, validates_to,
-                 fixed_prefix_blocks, trial_num_blocks, trial_length,
-                 JPG_REASS_OOO_SUFFIX_PROBE)) {
-        return true;
-      }
-      jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                           saved_length);
-      if (jpg_reassembly_checkpoint_requested()) {
-        return false;
-      }
-    }
-  }
-
-  jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
-                                       saved_length);
-  return false;
+  jpg_preheader_result = JPG_PREHEADER_INVALID;
+  if (!candidate || !jpg_active_retry_search
+      || candidate->carvehashkey != jpg_active_retry_key) { return false; }
+  jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks, saved_length);
+  jpg_preheader_result = jpg_preheader_resume(candidate, prefix_state,
+      fixed_prefix_blocks, JPG_PREHEADER_TWO, selected_moved_start, JPG_REASS_OOO_SUFFIX_PROBE,
+      &jpg_active_retry_search->preheader, validates, validates_to);
+  return jpg_preheader_result == JPG_PREHEADER_COMPLETE && *validates
+      && jpg_active_retry_search->preheader.active
+      && jpg_active_retry_search->preheader.phase == JPG_PREHEADER_READY;
 }
 
 static inline bool jpg_reassembly_try_hidden_rejected_successor(
@@ -12212,10 +13824,12 @@ static inline bool jpg_reassembly_begin_footer_interval(
     }
   }
   for (uint64_t index = 0; index < spec->offsets.numfooters; index++) {
-    int64_t actual = (int64_t)(spec->offsets.footers[index]
-                               / scalpel_state.blocksize);
-    int64_t apparent = filemirror_apparent_blocknumber(
-        scalpel_state.filemirror, actual);
+    int64_t first_apparent;
+    int64_t apparent;
+    if (!jpg_reassembly_footer_blocks(spec->offsets.footers[index],
+                                      &first_apparent, &apparent)) {
+      continue;
+    }
 
     if (apparent >= floor && apparent < next_footer) {
       floor = apparent + 1;
@@ -12446,6 +14060,122 @@ static inline bool jpg_reassembly_try_footer_tail(
   return false;
 }
 
+// A failed handoff restores the caller, not the last historical prefix tried.
+// Retain mapping/metadata only; immutable source bytes are rematerialized.
+typedef struct {
+  uint64_t num_blocks, length, best_validates_to;
+  int64_t newblock, block_choice_start;
+  bool chopped, fastpath, validates;
+  uint64_t validates_to;
+  int64_t *apparent_blocks;
+  roaring64_bitmap_t **choices;
+  void *stored;
+  JpgWrongBlockResult wrong;
+  JpgMcuValidationResult mcu;
+  unsigned long last_good_pos;
+  uint32_t blocksize;
+  int32_t dc_threshold, max_observed_dc_diff;
+  int allow_partial_decode;
+} JpgReassemblyHandoff;
+
+static inline void jpg_reassembly_handoff_save(CarveInfo *candidate,
+    bool validates, uint64_t validates_to, JpgReassemblyHandoff *saved);
+static inline void jpg_reassembly_handoff_finish(CarveInfo *candidate,
+    bool *validates, uint64_t *validates_to, JpgReassemblyHandoff *saved,
+    bool accepted);
+static inline bool jpg_reassembly_restore_retry_trial(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to, bool latest_frame_only);
+static inline bool jpg_reassembly_restore_retry(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to, bool latest_frame_only);
+
+static inline void jpg_reassembly_handoff_save(CarveInfo *candidate,
+    bool validates, uint64_t validates_to, JpgReassemblyHandoff *saved) {
+  memset(saved, 0, sizeof(*saved));
+  saved->num_blocks = blockvector_get_num_blocks(candidate->b);
+  saved->length = blockvector_get_data_length(candidate->b);
+  saved->best_validates_to = candidate->best_validates_to;
+  saved->newblock = candidate->newblock;
+  saved->block_choice_start = candidate->block_choice_start;
+  saved->chopped = candidate->chopped;
+  saved->fastpath = candidate->fastpath;
+  saved->validates = validates;
+  saved->validates_to = validates_to;
+  if (saved->num_blocks) {
+    saved->apparent_blocks = malloc(saved->num_blocks * sizeof(int64_t));
+    check_memory_allocation(saved->apparent_blocks, __LINE__, __FILE__,
+                            "jpg handoff mapping");
+    saved->choices = calloc(saved->num_blocks, sizeof(*saved->choices));
+    check_memory_allocation(saved->choices, __LINE__, __FILE__,
+                            "jpg handoff choices");
+    for (uint64_t i = 0; i < saved->num_blocks; i++) {
+      saved->apparent_blocks[i] =
+          blockvector_get_apparent_blocknumber(candidate->b, i);
+      saved->choices[i] = blockvector_clone_choice_exclusions(candidate->b, i);
+    }
+  }
+  // Clone the wrapper too: a decoder-only snapshot would lose saved sidecars.
+  saved->stored = carve_get_state(candidate->carvehashkey);
+  saved->wrong = jpg_wrongblock_result;
+  saved->mcu = jpg_mcu_result;
+  saved->last_good_pos = jpg_last_good_pos;
+  saved->blocksize = jpg_current_blocksize;
+  saved->dc_threshold = jpg_dc_threshold;
+  saved->max_observed_dc_diff = jpg_max_observed_dc_diff;
+  saved->allow_partial_decode = jpg_allow_partial_decode;
+}
+
+static inline void jpg_reassembly_handoff_finish(CarveInfo *candidate,
+    bool *validates, uint64_t *validates_to, JpgReassemblyHandoff *saved,
+    bool accepted) {
+  if (!accepted) {
+    resize_blockvector(candidate->b, saved->num_blocks);
+    for (uint64_t i = 0; i < saved->num_blocks; i++) {
+      blockvector_set_apparent_blocknumber(candidate->b, i,
+                                           saved->apparent_blocks[i]);
+    }
+    inflate_blockvector(candidate->b);
+    blockvector_set_data_length(candidate->b, saved->length);
+    if (saved->choices) {
+      for (uint64_t i = 0; i < saved->num_blocks; i++) {
+        blockvector_restore_choice_exclusions(candidate->b, i, saved->choices[i]);
+      }
+    }
+    candidate->best_validates_to = saved->best_validates_to;
+    candidate->newblock = saved->newblock;
+    candidate->block_choice_start = saved->block_choice_start;
+    candidate->chopped = saved->chopped;
+    candidate->fastpath = saved->fastpath;
+    *validates = saved->validates;
+    *validates_to = saved->validates_to;
+    if (saved->stored) {
+      carve_put_state(candidate->carvehashkey, saved->stored);
+    }
+    else {
+      // The public API has no erase operation and clone does not accept NULL.
+      // An empty wrapper is the same cold decoder miss, without trial sidecars.
+      JPGStoredCarveState empty = {0};
+      carve_put_state(candidate->carvehashkey, &empty);
+    }
+    jpg_wrongblock_result = saved->wrong;
+    jpg_mcu_result = saved->mcu;
+    jpg_last_good_pos = saved->last_good_pos;
+    jpg_current_blocksize = saved->blocksize;
+    jpg_dc_threshold = saved->dc_threshold;
+    jpg_max_observed_dc_diff = saved->max_observed_dc_diff;
+    jpg_allow_partial_decode = saved->allow_partial_decode;
+  }
+  if (saved->choices) {
+    for (uint64_t i = 0; i < saved->num_blocks; i++) {
+      if (saved->choices[i]) { roaring64_bitmap_free(saved->choices[i]); }
+    }
+    free(saved->choices);
+  }
+  free(saved->apparent_blocks);
+  jpg_free_carve_state(&saved->stored);
+}
+
 static inline void jpg_reassembly_restore_retry_frame(
     CarveInfo *candidate,
     JpgReassemblyRetryFrame *frame) {
@@ -12508,7 +14238,9 @@ static inline bool jpg_reassembly_apply_retry_choice(
       false, true, true, NULL);
 }
 
-static inline bool jpg_reassembly_restore_retry(
+// Explore historical alternatives. Charge/prune only completed trials; the
+// outer transaction restores the caller's exact logical source on false.
+static inline bool jpg_reassembly_restore_retry_trial(
     CarveInfo *candidate,
     JpgReassemblyRetrySearch *search,
     bool *validates,
@@ -12521,13 +14253,14 @@ static inline bool jpg_reassembly_restore_retry(
   while (search->frame_count > 0
          && search->attempts < JPG_REASS_RETRY_LIMIT) {
     JpgReassemblyRetryFrame *frame;
+    uint32_t selected = search->frame_count - 1;
 
     if (jpg_reassembly_checkpoint_requested()) {
       return false;
     }
 
     if (!search->replay_started) {
-      uint32_t selected = UINT32_MAX;
+      selected = UINT32_MAX;
 
       if (latest_frame_only) {
         selected = search->frame_count - 1;
@@ -12556,12 +14289,8 @@ static inline bool jpg_reassembly_restore_retry(
       if (selected == UINT32_MAX) {
         break;
       }
-      for (uint32_t i = selected + 1; i < search->frame_count; i++) {
-        jpg_reassembly_clear_retry_frame(&search->frames[i]);
-      }
-      search->frame_count = selected + 1;
     }
-    frame = &search->frames[search->frame_count - 1];
+    frame = &search->frames[selected];
 
     while (frame->next_choice < frame->choice_count
            && search->attempts < JPG_REASS_RETRY_LIMIT) {
@@ -12584,12 +14313,22 @@ static inline bool jpg_reassembly_restore_retry(
                      jpg_reassembly_retry_choice_score(&choice),
                      choice.max_dc_discontinuity);
       }
+      const uint64_t resource_epoch = jpg_decoder_resource_epoch;
+      const uint64_t checkpoint_epoch = jpg_checkpoint_observed_epoch;
       jpg_reassembly_restore_retry_frame(candidate, frame);
       const bool accepted = jpg_reassembly_apply_retry_choice(
           candidate, frame, &choice, validates, validates_to);
-      if (!accepted && jpg_reassembly_checkpoint_requested()) {
+      if (resource_epoch != jpg_decoder_resource_epoch
+          || checkpoint_epoch != jpg_checkpoint_observed_epoch
+          || (!accepted && jpg_reassembly_checkpoint_requested())) {
         return false;
       }
+      // Prune later frames only after this alternative completed. A resource
+      // refusal must retain both the current choice and pending later frames.
+      for (uint32_t i = selected + 1; i < search->frame_count; i++) {
+        jpg_reassembly_clear_retry_frame(&search->frames[i]);
+      }
+      search->frame_count = selected + 1;
       frame->next_choice++;
       search->attempts++;
       if (accepted) {
@@ -12607,6 +14346,22 @@ static inline bool jpg_reassembly_restore_retry(
     }
   }
   return false;
+}
+
+static inline bool jpg_reassembly_restore_retry(
+    CarveInfo *candidate, JpgReassemblyRetrySearch *search,
+    bool *validates, uint64_t *validates_to, bool latest_frame_only) {
+  if (!candidate || !candidate->b || !search || !validates || !validates_to
+      || !search->frame_count || search->attempts >= JPG_REASS_RETRY_LIMIT) {
+    return false;
+  }
+  JpgReassemblyHandoff saved;
+  jpg_reassembly_handoff_save(candidate, *validates, *validates_to, &saved);
+  const bool accepted = jpg_reassembly_restore_retry_trial(
+      candidate, search, validates, validates_to, latest_frame_only);
+  jpg_reassembly_handoff_finish(candidate, validates, validates_to,
+                                &saved, accepted);
+  return accepted;
 }
 
 static inline bool jpg_reassembly_progressive_entropy_score(
@@ -14064,6 +15819,159 @@ static inline void jpg_reassembly_group_hidden_boundary_choices(
   }
 }
 
+// Keep the original local/global order and ranking. A trial publishes its
+// cursor only after every decoder probe completes without interruption.
+static inline JpgScatterResult jpg_scatter_resume(
+    CarveInfo *candidate, const JPGCarveState *prefix, uint32_t fixed,
+    bool prefer, JpgScatterProgress *p, JpgOOOBridgeChoice *best) {
+  JpgBridgeInputs inputs = {0};
+  JpgBridgeBinding binding;
+  JpgPreheaderTls caller_tls;
+  JpgOOOBridgeShortlist *caller_shortlist = jpg_reassembly_bridge_shortlist;
+  if (!candidate || !prefix || !p || !best || !caller_shortlist
+      || !jpg_preheader_tls_capture(&caller_tls) || !jpg_scatter_valid(p)) {
+    return JPG_SCATTER_INVALID;
+  }
+  inputs.fixed_prefix_blocks = fixed;
+  inputs.entropy_start = prefix->entropy_start;
+  inputs.have_prefix_state = prefix->valid;
+  inputs.progressive = prefix->is_progressive;
+  inputs.restart_interval = prefix->restart_interval;
+  inputs.natural_tail_actual = inputs.footer_actual = -1;
+  if (!jpg_bridge_capture_binding(candidate, &inputs, &binding)) {
+    return JPG_SCATTER_INVALID;
+  }
+  const int64_t last = (int64_t)filemirror_apparent_blocks(scalpel_state.filemirror);
+  if (p->active && (p->prefer_continuation != prefer
+          || p->apparent_blocks != (uint64_t)last
+          || !jpg_bridge_binding_equal(&p->binding, &binding))) {
+    memset(p, 0, sizeof(*p));
+  }
+  if (!p->active) {
+    p->active = p->version = 1;
+    p->binding = binding; p->inputs = inputs;
+    memcpy(&p->seed, prefix, sizeof(*prefix));
+    p->tls = caller_tls;
+    p->prefer_continuation = prefer;
+    p->apparent_blocks = last;
+    p->tail = blockvector_get_apparent_blocknumber(candidate->b, binding.source_blocks - 1);
+    p->local_first = p->tail > JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS
+        ? p->tail - JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS : 0;
+    p->next = p->tail - 1;
+    p->best = *best; p->shortlist = *caller_shortlist;
+    jpg_scatter_seal(p);
+    if (!jpg_scatter_valid(p)) {
+      memset(p, 0, sizeof(*p));
+      return JPG_SCATTER_INVALID;
+    }
+    if (jpg_active_retry_search && p == &jpg_active_retry_search->scatter[0]) {
+      memset(&jpg_active_retry_search->scatter[1], 0,
+             JPG_REASS_SCATTER_LOOKAHEAD_CHOICES * sizeof(*p));
+    }
+  }
+  if (jpg_reassembly_debug_candidate(candidate)) {
+    lock_fprintf(stderr, "[jpgdbg] scatter_resume phase=%u next=%" PRId64
+                 " completed=%" PRIu64 "\n", p->phase, p->next, p->completed);
+  }
+  JpgScatterResult result = JPG_SCATTER_COMPLETE;
+  while (p->phase != 2) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      result = JPG_SCATTER_PAUSED;
+      break;
+    }
+    const uint64_t limit = p->phase == 0
+        ? JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS : JPG_REASS_OOO_MAX_TRIALS;
+    if (p->trials[p->phase] >= limit
+        || (p->phase == 0 ? p->next < p->local_first : p->next >= last)) {
+      p->phase++;
+      p->next = 0;
+      jpg_scatter_seal(p);
+      continue;
+    }
+    const int64_t moved = p->next;
+    const int64_t following = moved + (p->phase == 0 ? -1 : 1);
+    if ((p->phase == 1 && moved >= p->local_first && moved < p->tail)
+        || !jpg_reassembly_ooo_apparent_available(candidate, moved)) {
+      p->next = following;
+      jpg_scatter_seal(p);
+      continue;
+    }
+    const uint64_t resource = jpg_decoder_resource_epoch;
+    const uint64_t checkpoint = jpg_checkpoint_observed_epoch;
+    JpgOOOBridgeChoice trial = {0};
+    jpg_preheader_tls_restore(&p->tls);
+    bool evaluated = prefer
+        ? jpg_reassembly_evaluate_baseline_bridge(candidate, &p->seed, true,
+              fixed, binding.source_blocks, binding.source_length, moved, 1, -1, 0, &trial)
+        : jpg_reassembly_evaluate_baseline_scatter_block(candidate, &p->seed,
+              fixed, binding.source_blocks, binding.source_length, moved, true, &trial);
+    if (resource == jpg_decoder_resource_epoch && checkpoint == jpg_checkpoint_observed_epoch
+        && evaluated && !trial.full_validates && !trial.direct_validates
+        && trial.huffman_support && binding.blocksize <= JPG_REASS_SMALL_BLOCK_BRIDGE_BYTES) {
+      uint64_t run = CEILDIV(JPG_REASS_SMALL_BLOCK_BRIDGE_BYTES, binding.blocksize);
+      if (run > JPG_REASS_OOO_MAX_RUN) {
+        run = JPG_REASS_OOO_MAX_RUN;
+      }
+      if (run > 0 && run < (uint64_t)(last - moved)) {
+        JpgOOOBridgeChoice exact = {0};
+        if (jpg_reassembly_evaluate_baseline_bridge(candidate, &p->seed, true,
+                fixed, binding.source_blocks, binding.source_length,
+                moved, run, moved + (int64_t)run, 0, &exact) && exact.full_validates) {
+          trial = exact;
+        }
+      }
+    }
+    jpg_reassembly_ooo_restore_candidate(candidate, binding.source_blocks, binding.source_length);
+    if (resource != jpg_decoder_resource_epoch || checkpoint != jpg_checkpoint_observed_epoch) {
+      result = resource != jpg_decoder_resource_epoch ? JPG_SCATTER_RESOURCE : JPG_SCATTER_PAUSED;
+      break;
+    }
+    JpgPreheaderTls completed_tls;
+    if (!jpg_preheader_tls_capture(&completed_tls) || !jpg_preheader_tls_valid(&completed_tls)
+        || !jpg_bridge_choice_valid(&trial, p->apparent_blocks)) {
+      result = JPG_SCATTER_INVALID;
+      break;
+    }
+    // Rankings and the next position form one completed work item.
+    if (evaluated) {
+      if (!prefer) {
+        trial.apparent_continuation = false;
+      }
+      jpg_reassembly_bridge_shortlist = &p->shortlist;
+      jpg_reassembly_shortlist_baseline_bridge(&trial);
+      jpg_reassembly_bridge_shortlist = caller_shortlist;
+      if (prefer ? jpg_reassembly_baseline_bridge_better(&trial, &p->best)
+                 : jpg_reassembly_baseline_scatter_better(&trial, &p->best)) {
+        p->best = trial;
+      }
+    }
+    p->tls = completed_tls;
+    p->trials[p->phase]++;
+    p->completed++;
+    p->next = following;
+    if (evaluated && jpg_reassembly_baseline_bridge_conclusive(&p->best)) {
+      p->phase = 2;
+    }
+    jpg_scatter_seal(p);
+  }
+  if (result == JPG_SCATTER_COMPLETE) {
+    JpgBridgeBinding final;
+    if (!jpg_bridge_capture_binding(candidate, &inputs, &final)
+        || !jpg_bridge_binding_equal(&p->binding, &final)) {
+      result = JPG_SCATTER_STALE;
+    }
+    else {
+      *best = p->best;
+      *caller_shortlist = p->shortlist;
+      jpg_preheader_tls_restore(&p->tls);
+    }
+  }
+  if (result != JPG_SCATTER_COMPLETE) {
+    jpg_preheader_tls_restore(&caller_tls);
+  }
+  return result;
+}
+
 static inline bool jpg_reassembly_rank_global_baseline_block(
     CarveInfo *candidate,
     JPGCarveState *prefix_state,
@@ -14071,10 +15979,10 @@ static inline bool jpg_reassembly_rank_global_baseline_block(
     uint64_t saved_num_blocks,
     uint64_t saved_length,
     int64_t last_apparent,
-    bool prefer_apparent_continuation,
+    bool prefer_apparent_continuation, JpgScatterProgress *saved_scan,
     JpgOOOBridgeChoice *best) {
-  uint64_t trials = 0;
   bool hidden_boundary_search;
+  jpg_scatter_result = JPG_SCATTER_COMPLETE;
 
   if (!candidate || !prefix_state || !prefix_state->valid || !best) {
     return true;
@@ -14272,109 +16180,9 @@ static inline bool jpg_reassembly_rank_global_baseline_block(
     return true;
   }
 
-  int64_t tail_apparent = saved_num_blocks > 0
-                              ? blockvector_get_apparent_blocknumber(
-                                    candidate->b, saved_num_blocks - 1)
-                              : -1;
-  int64_t local_first = tail_apparent - JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS;
-  bool conclusive = false;
-
-  if (local_first < 0) {
-    local_first = 0;
-  }
-
-  // Try nearby preceding blocks first. A displaced run commonly sits close to
-  // the current physical run, while the global pass preserves broad coverage.
-  for (uint32_t phase = 0;
-       phase < 2 && !conclusive && !jpg_reassembly_checkpoint_requested();
-       phase++) {
-    int64_t apparent = phase == 0 ? tail_apparent - 1 : 0;
-    uint64_t trial_limit = phase == 0
-                               ? JPG_REASS_OOO_LOCAL_BACKSCAN_BLOCKS
-                               : JPG_REASS_OOO_MAX_TRIALS;
-
-    trials = 0;
-    while (trials < trial_limit
-           && (phase == 0 ? apparent >= local_first
-                          : apparent < last_apparent)) {
-      JpgOOOBridgeChoice trial;
-      int64_t trial_apparent = apparent;
-
-      if (phase == 0) {
-        apparent--;
-      }
-      else {
-        apparent++;
-      }
-
-      if (jpg_reassembly_checkpoint_requested()) {
-        break;
-      }
-      if (phase == 1 && trial_apparent >= local_first
-          && trial_apparent < tail_apparent) {
-        continue;
-      }
-      if (!jpg_reassembly_ooo_apparent_available(candidate,
-                                                  trial_apparent)) {
-        continue;
-      }
-      trials++;
-      memset(&trial, 0, sizeof(trial));
-      bool evaluated = prefer_apparent_continuation
-          ? jpg_reassembly_evaluate_baseline_bridge(
-                candidate, prefix_state, true, fixed_prefix_blocks,
-                saved_num_blocks, saved_length, trial_apparent, 1, -1, 0,
-                &trial)
-          : jpg_reassembly_evaluate_baseline_scatter_block(
-                candidate, prefix_state, fixed_prefix_blocks,
-                saved_num_blocks, saved_length, trial_apparent, true, &trial);
-
-      if (evaluated && !trial.full_validates && !trial.direct_validates
-          && trial.huffman_support && scalpel_state.blocksize > 0
-          && scalpel_state.blocksize <= JPG_REASS_SMALL_BLOCK_BRIDGE_BYTES) {
-        uint64_t exact_run_len =
-            CEILDIV(JPG_REASS_SMALL_BLOCK_BRIDGE_BYTES,
-                    scalpel_state.blocksize);
-
-        if (exact_run_len > JPG_REASS_OOO_MAX_RUN) {
-          exact_run_len = JPG_REASS_OOO_MAX_RUN;
-        }
-        if (exact_run_len > 0
-            && exact_run_len
-                   < (uint64_t)(last_apparent - trial_apparent)) {
-          JpgOOOBridgeChoice exact_trial;
-          int64_t suffix_start =
-              trial_apparent + (int64_t)exact_run_len;
-
-          memset(&exact_trial, 0, sizeof(exact_trial));
-          if (jpg_reassembly_evaluate_baseline_bridge(
-                  candidate, prefix_state, true, fixed_prefix_blocks,
-                  saved_num_blocks, saved_length, trial_apparent,
-                  exact_run_len, suffix_start, 0, &exact_trial)
-              && exact_trial.full_validates) {
-            trial = exact_trial;
-          }
-        }
-      }
-
-      if (evaluated) {
-        if (!prefer_apparent_continuation) {
-          trial.apparent_continuation = false;
-        }
-        jpg_reassembly_shortlist_baseline_bridge(&trial);
-        if (prefer_apparent_continuation
-            ? jpg_reassembly_baseline_bridge_better(&trial, best)
-            : jpg_reassembly_baseline_scatter_better(&trial, best)) {
-          *best = trial;
-        }
-        if (jpg_reassembly_baseline_bridge_conclusive(best)) {
-          conclusive = true;
-          break;
-        }
-      }
-    }
-  }
-  return !jpg_reassembly_checkpoint_requested();
+  jpg_scatter_result = jpg_scatter_resume(candidate, prefix_state, fixed_prefix_blocks,
+      prefer_apparent_continuation, saved_scan, best);
+  return jpg_scatter_result == JPG_SCATTER_COMPLETE;
 }
 
 static inline void jpg_reassembly_rank_nearby_baseline_bridge(
@@ -14442,7 +16250,7 @@ static inline bool jpg_reassembly_refine_baseline_scatter_lookahead(
     uint32_t fixed_prefix_blocks,
     uint64_t saved_num_blocks,
     uint64_t saved_length,
-    int64_t last_apparent,
+    int64_t last_apparent, JpgScatterProgress *saved_scans,
     JpgOOOBridgeChoice *best) {
   JpgOOOBridgeShortlist *shortlist = jpg_reassembly_bridge_shortlist;
   JpgOOOBridgeChoice choices[JPG_REASS_SCATTER_LOOKAHEAD_CHOICES];
@@ -14453,6 +16261,7 @@ static inline bool jpg_reassembly_refine_baseline_scatter_lookahead(
   bool selected_next_conclusive = false;
   double selected_score = HUGE_VAL;
   double cutoff;
+  bool complete = true;
 
   if (!candidate || !prefix_state || !prefix_state->valid || !shortlist
       || !best || !best->found || best->run_len != 1
@@ -14497,6 +16306,8 @@ static inline bool jpg_reassembly_refine_baseline_scatter_lookahead(
     double score;
 
     if (jpg_reassembly_checkpoint_requested()) {
+      jpg_scatter_result = JPG_SCATTER_PAUSED;
+      complete = false;
       break;
     }
     jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
@@ -14504,16 +16315,27 @@ static inline bool jpg_reassembly_refine_baseline_scatter_lookahead(
     jpg_reassembly_ooo_append_range(candidate, choices[index].moved_start, 1);
     trial_num_blocks = blockvector_get_num_blocks(candidate->b);
     trial_length = blockvector_get_data_length(candidate->b);
+    const uint64_t resource = jpg_decoder_resource_epoch;
+    const uint64_t checkpoint = jpg_checkpoint_observed_epoch;
     trial_validates = jpg_reassembly_validate_direct(
         candidate, &trial_state, &trial_validates_to, fixed_prefix_blocks);
+    if (resource != jpg_decoder_resource_epoch || checkpoint != jpg_checkpoint_observed_epoch) {
+      jpg_scatter_result = resource != jpg_decoder_resource_epoch
+          ? JPG_SCATTER_RESOURCE : JPG_SCATTER_PAUSED;
+      complete = false;
+      break;
+    }
     memset(&next, 0, sizeof(next));
     if (!trial_validates && trial_state.valid) {
       memset(&lookahead_shortlist, 0, sizeof(lookahead_shortlist));
       jpg_reassembly_bridge_shortlist = &lookahead_shortlist;
-      jpg_reassembly_rank_global_baseline_block(
+      complete = jpg_reassembly_rank_global_baseline_block(
           candidate, &trial_state, fixed_prefix_blocks,
-          trial_num_blocks, trial_length, last_apparent, false, &next);
+          trial_num_blocks, trial_length, last_apparent, false, &saved_scans[index], &next);
       jpg_reassembly_bridge_shortlist = saved_shortlist;
+      if (!complete) {
+        break;
+      }
       next_conclusive = jpg_reassembly_baseline_bridge_conclusive(&next);
     }
     score = jpg_reassembly_retry_choice_score(&choices[index]);
@@ -14548,7 +16370,7 @@ static inline bool jpg_reassembly_refine_baseline_scatter_lookahead(
   jpg_reassembly_bridge_shortlist = shortlist;
   jpg_reassembly_ooo_restore_candidate(candidate, saved_num_blocks,
                                        saved_length);
-  if (evaluated < 2) {
+  if (!complete || evaluated < 2) {
     return false;
   }
   *best = choices[selected];
@@ -15562,6 +17384,466 @@ static inline bool jpg_reassembly_try_ooo_run_repair(
   return false;
 }
 
+typedef enum {
+  JPG_BRIDGE_SCAN_COMPLETE,
+  JPG_BRIDGE_SCAN_PAUSED,
+  JPG_BRIDGE_SCAN_RESOURCE,
+  JPG_BRIDGE_SCAN_STALE,
+  JPG_BRIDGE_SCAN_INVALID
+} JpgBridgeScanResult;
+
+static inline int64_t jpg_bridge_next_actual(int64_t apparent, uint64_t image_blocks);
+static inline void jpg_bridge_finish_scan_phase(JpgBridgeProgress *next,
+    const JPGReassemblyForwardChoice *forward);
+static inline void jpg_bridge_prepare_refinement(JpgBridgeProgress *next);
+static inline void jpg_bridge_finish_refinement(JpgBridgeProgress *next);
+static inline JpgBridgeScanResult jpg_bridge_scan_resume(CarveInfo *candidate,
+    const JPGCarveState *prefix, const JpgBridgeInputs *inputs,
+    const JPGReassemblyForwardChoice *forward, JpgBridgeProgress *progress,
+    JpgOOOBridgeChoice *best, JpgOOOBridgeChoice *entry,
+    JpgOOOBridgeShortlist *shortlist);
+
+// The current apparent ordering stays fixed during a reassembly invocation.
+static inline int64_t jpg_bridge_next_actual(int64_t apparent, uint64_t image_blocks) {
+  const uint64_t available = filemirror_apparent_blocks(scalpel_state.filemirror);
+  return apparent < 0 || (uint64_t)apparent >= available
+      ? (int64_t)image_blocks
+      : filemirror_actual_blocknumber(scalpel_state.filemirror, apparent);
+}
+
+// Preserve raw prepass, anchored/global interleaving and existing early exits.
+// Rankings contain physical positions; these comparisons use only ordering or
+// equality, never apparent-distance arithmetic or block reads.
+static inline void jpg_bridge_finish_scan_phase(JpgBridgeProgress *n,
+    const JPGReassemblyForwardChoice *forward) {
+  n->next_actual = 0;
+  if (n->phase == JPG_BRIDGE_RAW_ANCHOR) {
+    if (n->run_len < JPG_REASS_OOO_MAX_RUN) {
+      n->run_len++;
+      return;
+    }
+    JPGReassemblyForwardChoice physical_forward = *forward;
+    physical_forward.apparent = forward->actual;
+    n->anchored_complete = n->raw_best.found && n->raw_runner_up.found
+        && n->raw_best.progressive_entropy_supported
+        && n->raw_best.progressive_entropy_score < JPG_REASS_PROGRESSIVE_RATE_LIMIT
+        && n->raw_best.boundary.valid && n->raw_runner_up.boundary.valid
+        && n->raw_best.boundary.normalized * JPG_REASS_PROGRESSIVE_BOUNDARY_RATIO
+             < n->raw_runner_up.boundary.normalized
+        && jpg_reassembly_progressive_bridge_preferred(&n->raw_best, &physical_forward);
+    if (n->anchored_complete) {
+      n->best = n->raw_best;
+      n->phase = JPG_BRIDGE_REFINE;
+    }
+    else {
+      n->phase = JPG_BRIDGE_ANCHORED;
+      n->run_len = 1;
+    }
+  }
+  else if (n->phase == JPG_BRIDGE_ANCHORED) {
+    n->anchored_complete = n->inputs.progressive
+        ? jpg_reassembly_progressive_bridge_conclusive(&n->best)
+        : n->best.direct_validates;
+    n->phase = n->anchored_complete ? JPG_BRIDGE_REFINE : JPG_BRIDGE_GLOBAL;
+  }
+  else {
+    n->anchored_complete = n->inputs.progressive
+        ? jpg_reassembly_progressive_bridge_conclusive(&n->best)
+        : jpg_reassembly_baseline_bridge_conclusive(&n->best);
+    if (n->anchored_complete || n->run_len == JPG_REASS_OOO_MAX_RUN) {
+      n->phase = JPG_BRIDGE_REFINE;
+    }
+    else {
+      n->phase = JPG_BRIDGE_ANCHORED;
+      n->run_len++;
+    }
+  }
+}
+
+// Freeze the original refinement order before evaluating any length. The
+// existing helper refines the first best, then distinct entry-ranked starts.
+static inline void jpg_bridge_prepare_refinement(JpgBridgeProgress *n) {
+  if (n->inputs.restart_anchor_required && n->restart_entry.found) {
+    n->best = n->restart_entry;
+  }
+  if (n->inputs.progressive || !n->best.found
+      || n->binding.blocksize >= JPG_REASS_BASELINE_SEED_PROBE_BYTES) {
+    n->phase = JPG_BRIDGE_READY;
+    return;
+  }
+  n->refine_work[n->refine_count++] = n->best;
+  for (uint32_t rank = 0; rank < n->shortlist.entry_only_count; rank++) {
+    const JpgOOOBridgeChoice *choice = &n->shortlist.entry_only_choices[rank];
+    bool seen = false;
+    for (uint32_t i = 0; i < n->refine_count; i++) {
+      if (n->refine_work[i].moved_start == choice->moved_start) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      n->refine_work[n->refine_count++] = *choice;
+    }
+  }
+}
+
+// Keep original-scale choice scores separate from scale-2 refinement ranking.
+static inline void jpg_bridge_finish_refinement(JpgBridgeProgress *n) {
+  if (n->refine_qualified >= 2 && n->refine_best.found
+      && jpg_reassembly_baseline_bridge_better(&n->refine_best, &n->best)) {
+    n->best = n->refine_best;
+  }
+  n->refine_index++;
+  n->refine_length = 1;
+  n->refine_qualified = 0;
+  memset(&n->refine_best, 0, sizeof(n->refine_best));
+  memset(&n->refine_ranking_best, 0, sizeof(n->refine_ranking_best));
+  if (n->refine_index == n->refine_count) {
+    n->phase = JPG_BRIDGE_READY;
+  }
+}
+
+// Preserve only completed trials. Domain fingerprints are computed on entry
+// and READY, never per trial. Live range checks still apply; the original domain
+// binding is saved unchanged and checked again after a queue return/restore.
+static inline JpgBridgeScanResult jpg_bridge_scan_resume(CarveInfo *candidate,
+    const JPGCarveState *prefix, const JpgBridgeInputs *inputs,
+    const JPGReassemblyForwardChoice *forward, JpgBridgeProgress *progress,
+    JpgOOOBridgeChoice *best, JpgOOOBridgeChoice *entry,
+    JpgOOOBridgeShortlist *shortlist) {
+  JpgBridgeBinding observed;
+  if (!candidate || !prefix || !inputs || !forward || !progress || !best
+      || !entry || !shortlist || !jpg_bridge_capture_binding(candidate, inputs, &observed)) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  JpgBridgeInputs compared_inputs = *inputs;
+  jpg_forward_save_choice(&compared_inputs.forward, forward);
+  if (!XXH128_isEqual(jpg_bridge_inputs_hash(inputs),
+                     jpg_bridge_inputs_hash(&compared_inputs))) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  if (progress->active && !jpg_bridge_binding_equal(&progress->binding, &observed)) {
+    jpg_bridge_clear(progress);
+  }
+  if (!progress->active && !jpg_bridge_start(progress, &observed, inputs, prefix)) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  // Scoring must keep its original decoder frontier after a cache rebuild.
+  // This frozen seed is evaluator-only, never restored into the live owner.
+  prefix = &progress->seed;
+  const uint64_t blocks = observed.source_blocks;
+  const uint64_t length = observed.source_length;
+  const int64_t last = (int64_t)filemirror_apparent_blocks(scalpel_state.filemirror);
+  const int64_t suffix = inputs->natural_tail_actual >= 0
+      ? filemirror_apparent_blocknumber(scalpel_state.filemirror, inputs->natural_tail_actual) : -1;
+  if (suffix < 0 || !inputs->suffix_len) {
+    return JPG_BRIDGE_SCAN_STALE;
+  }
+  while (progress->phase != JPG_BRIDGE_READY) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return JPG_BRIDGE_SCAN_PAUSED;
+    }
+    JpgBridgeTransaction transaction;
+    if (!jpg_bridge_begin(progress, &observed, &transaction)) {
+      return JPG_BRIDGE_SCAN_INVALID;
+    }
+    JpgBridgeProgress *n = &transaction.next;
+    const uint64_t checkpoint_epoch = jpg_checkpoint_observed_epoch;
+    if (n->phase == JPG_BRIDGE_REFINE) {
+      if (!n->refine_count) {
+        jpg_bridge_prepare_refinement(n);
+      }
+      else {
+        JpgOOOBridgeChoice work;
+        if (!jpg_bridge_choice_from_physical(candidate, &progress->binding,
+                &observed, &n->refine_work[n->refine_index], &work)) {
+          return JPG_BRIDGE_SCAN_STALE;
+        }
+        if (n->refine_length > JPG_REASS_OOO_MAX_RUN || work.direct_validates
+            || !work.huffman_support || !work.suffix_len) {
+          jpg_bridge_finish_refinement(n);
+        }
+        else {
+          JpgOOOBridgeChoice trial = {0};
+          JpgOOOBridgeChoice ranked = {0};
+          const uint64_t run = n->refine_length;
+          bool usable = jpg_reassembly_evaluate_baseline_bridge(candidate, prefix,
+              inputs->have_prefix_state, (uint32_t)inputs->fixed_prefix_blocks,
+              blocks, length, work.moved_start, run, suffix, inputs->suffix_len, &trial)
+              && trial.huffman_support && trial.suffix_len;
+          if (usable && transaction.resource_epoch == jpg_decoder_resource_epoch
+              && checkpoint_epoch == jpg_checkpoint_observed_epoch) {
+            jpg_reassembly_ooo_restore_candidate(candidate, blocks, length);
+            jpg_reassembly_ooo_append_range(candidate, work.moved_start, run);
+            jpg_reassembly_ooo_append_range(candidate, suffix, trial.suffix_len);
+            uint64_t materialized_length = 0;
+            char *data = jpg_reassembly_materialize_candidate(candidate, &materialized_length);
+            ranked = trial;
+            ranked.boundary = jpg_boundary_score_scaled(data, length,
+                                                        materialized_length, 2, false);
+            const uint64_t end = length + run * scalpel_state.blocksize;
+            if (end < materialized_length) {
+              ranked.suffix_boundary = jpg_boundary_score_scaled(data, end,
+                  materialized_length, 2, false);
+            }
+            usable = trial.boundary.valid && trial.suffix_boundary.valid
+                && ranked.boundary.valid && ranked.suffix_boundary.valid;
+          }
+          jpg_reassembly_ooo_restore_candidate(candidate, blocks, length);
+          if (transaction.resource_epoch != jpg_decoder_resource_epoch) {
+            return JPG_BRIDGE_SCAN_RESOURCE;
+          }
+          if (checkpoint_epoch != jpg_checkpoint_observed_epoch) {
+            return JPG_BRIDGE_SCAN_PAUSED;
+          }
+          if (usable) {
+            JpgOOOBridgeChoice physical_trial, physical_ranked;
+            if (!jpg_bridge_choice_to_physical(candidate, &progress->binding, &observed,
+                    &trial, &physical_trial)
+                || !jpg_bridge_choice_to_physical(candidate, &progress->binding, &observed,
+                    &ranked, &physical_ranked)) {
+              return JPG_BRIDGE_SCAN_STALE;
+            }
+            n->refine_qualified++;
+            if (jpg_reassembly_baseline_bridge_better(&physical_ranked, &n->refine_ranking_best)) {
+              n->refine_ranking_best = physical_ranked;
+              n->refine_best = physical_trial;
+            }
+          }
+          n->refine_length++;
+        }
+      }
+    }
+    else {
+      const int64_t moved = jpg_reassembly_apparent_lower_bound(n->next_actual);
+      const uint32_t budget = n->phase == JPG_BRIDGE_GLOBAL
+          ? n->global_trials : n->anchored_trials;
+      if (moved >= last || (int64_t)n->run_len > last - moved
+          || budget >= JPG_REASS_OOO_MAX_TRIALS) {
+        jpg_bridge_finish_scan_phase(n, forward);
+      }
+      else {
+        const uint64_t anchor = jpg_reassembly_raw_anchor_distance(
+            moved, n->run_len, JPG_REASS_OOO_ANCHOR_BACKSCAN_BLOCKS);
+        bool plausible = n->phase == JPG_BRIDGE_RAW_ANCHOR ? anchor == 1
+            : n->phase == JPG_BRIDGE_ANCHORED ? anchor != 0 : anchor == 0;
+        if (plausible && n->phase != JPG_BRIDGE_RAW_ANCHOR && inputs->restart_anchor_required) {
+          plausible = jpg_reassembly_apparent_range_has_restart_marker(
+              moved, n->run_len, (uint8_t)inputs->expected_restart);
+        }
+        if (plausible) {
+          plausible = jpg_reassembly_bridge_candidate_plausible(moved, inputs->progressive);
+        }
+        if (plausible) {
+          JpgOOOBridgeChoice trial = {0};
+          const bool found = inputs->progressive
+              ? jpg_reassembly_evaluate_progressive_bridge(candidate, prefix,
+                  inputs->have_prefix_state, (uint32_t)inputs->fixed_prefix_blocks,
+                  blocks, length, moved, n->run_len, suffix, inputs->suffix_len,
+                  inputs->tail_has_zero_before_footer, &trial)
+              : jpg_reassembly_evaluate_baseline_bridge(candidate, prefix,
+                  inputs->have_prefix_state, (uint32_t)inputs->fixed_prefix_blocks,
+                  blocks, length, moved, n->run_len, suffix, inputs->suffix_len, &trial);
+          jpg_reassembly_ooo_restore_candidate(candidate, blocks, length);
+          if (transaction.resource_epoch != jpg_decoder_resource_epoch) {
+            return JPG_BRIDGE_SCAN_RESOURCE;
+          }
+          if (checkpoint_epoch != jpg_checkpoint_observed_epoch) {
+            return JPG_BRIDGE_SCAN_PAUSED;
+          }
+          if (n->phase == JPG_BRIDGE_GLOBAL) {
+            n->global_trials++;
+          }
+          else {
+            n->anchored_trials++;
+          }
+          if (found) {
+            JpgOOOBridgeChoice physical;
+            if (!jpg_bridge_choice_to_physical(candidate, &progress->binding,
+                    &observed, &trial, &physical)) {
+              return JPG_BRIDGE_SCAN_STALE;
+            }
+            JpgOOOBridgeShortlist *previous = jpg_reassembly_bridge_shortlist;
+            jpg_reassembly_bridge_shortlist = &n->shortlist;
+            if (inputs->progressive) {
+              jpg_reassembly_rank_progressive_bridge(&n->best, &physical);
+              if (n->phase == JPG_BRIDGE_RAW_ANCHOR) {
+                if (jpg_reassembly_progressive_bridge_better(&physical, &n->raw_best)) {
+                  n->raw_runner_up = n->raw_best;
+                  n->raw_best = physical;
+                }
+                else if (jpg_reassembly_progressive_bridge_better(&physical, &n->raw_runner_up)) {
+                  n->raw_runner_up = physical;
+                }
+              }
+            }
+            else {
+              jpg_reassembly_rank_baseline_bridge(&n->best, &physical);
+              jpg_reassembly_rank_baseline_entry(&n->baseline_entry, &physical);
+              if (inputs->restart_anchor_required
+                  && jpg_reassembly_restart_entry_better(&physical, &n->restart_entry)) {
+                n->restart_entry = physical;
+              }
+            }
+            jpg_reassembly_bridge_shortlist = previous;
+          }
+        }
+        n->next_actual = jpg_bridge_next_actual(moved + 1, observed.image_blocks);
+      }
+    }
+    if (!jpg_bridge_publish(progress, &transaction, &observed, true)) {
+      return transaction.resource_epoch != jpg_decoder_resource_epoch
+          ? JPG_BRIDGE_SCAN_RESOURCE : JPG_BRIDGE_SCAN_STALE;
+    }
+  }
+  JpgBridgeBinding final;
+  if (!jpg_bridge_capture_binding(candidate, inputs, &final)
+      || !jpg_bridge_binding_equal(&progress->binding, &final)) {
+    return JPG_BRIDGE_SCAN_STALE;
+  }
+  JpgOOOBridgeChoice result_best, result_entry;
+  JpgOOOBridgeShortlist result_shortlist = progress->shortlist;
+  if (!jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+          &progress->best, &result_best)
+      || !jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+          &progress->baseline_entry, &result_entry)) {
+    return JPG_BRIDGE_SCAN_STALE;
+  }
+  for (uint32_t i = 0; i < result_shortlist.count; i++) {
+    if (!jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+            &progress->shortlist.choices[i], &result_shortlist.choices[i])) {
+      return JPG_BRIDGE_SCAN_STALE;
+    }
+  }
+  for (uint32_t i = 0; i < result_shortlist.entry_only_count; i++) {
+    if (!jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+            &progress->shortlist.entry_only_choices[i], &result_shortlist.entry_only_choices[i])) {
+      return JPG_BRIDGE_SCAN_STALE;
+    }
+  }
+  *best = result_best;
+  *entry = result_entry;
+  *shortlist = result_shortlist;
+  return JPG_BRIDGE_SCAN_COMPLETE;
+}
+
+static inline JpgBridgeScanResult jpg_progressive_ooo_scan_resume(
+    CarveInfo *candidate, const JPGCarveState *prefix, uint32_t fixed_prefix_blocks,
+    JpgBridgeProgress *progress, JpgOOOBridgeChoice *best,
+    JpgOOOBridgeShortlist *shortlist);
+
+// Resume only the progressive single-block search without a natural tail.
+// Its inputs are disjoint from the suffix bridge search. Reuse that carrier's
+// physical cursor, frozen seed, ranks and codec without changing its layout.
+// Keep the original ascending order, eligibility, budget and no-early-exit rule.
+static inline JpgBridgeScanResult jpg_progressive_ooo_scan_resume(
+    CarveInfo *candidate, const JPGCarveState *prefix, uint32_t fixed_prefix_blocks,
+    JpgBridgeProgress *progress, JpgOOOBridgeChoice *best,
+    JpgOOOBridgeShortlist *shortlist) {
+  if (!candidate || !prefix || !prefix->valid || !prefix->is_progressive
+      || !progress || !best || !shortlist) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  JpgBridgeInputs inputs = {0};
+  inputs.fixed_prefix_blocks = fixed_prefix_blocks;
+  inputs.entropy_start = prefix->entropy_start;
+  inputs.natural_tail_actual = -1;
+  inputs.footer_actual = -1;
+  inputs.have_prefix_state = true;
+  inputs.progressive = true;
+  inputs.restart_interval = prefix->restart_interval;
+  JpgBridgeBinding observed;
+  if (!jpg_bridge_capture_binding(candidate, &inputs, &observed)) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  if (progress->active && !jpg_bridge_binding_equal(&progress->binding, &observed)) {
+    jpg_bridge_clear(progress);
+  }
+  if (!progress->active) {
+    if (!jpg_bridge_start(progress, &observed, &inputs, prefix)) {
+      return JPG_BRIDGE_SCAN_INVALID;
+    }
+    progress->phase = JPG_BRIDGE_GLOBAL;
+  }
+  if (!jpg_bridge_valid(progress)
+      || (progress->phase != JPG_BRIDGE_GLOBAL && progress->phase != JPG_BRIDGE_READY)) {
+    return JPG_BRIDGE_SCAN_INVALID;
+  }
+  const uint64_t blocks = observed.source_blocks;
+  const uint64_t length = observed.source_length;
+  const int64_t last = filemirror_apparent_blocks(scalpel_state.filemirror);
+  while (progress->phase != JPG_BRIDGE_READY) {
+    if (jpg_reassembly_checkpoint_requested()) {
+      return JPG_BRIDGE_SCAN_PAUSED;
+    }
+    JpgBridgeTransaction transaction;
+    if (!jpg_bridge_begin(progress, &observed, &transaction)) {
+      return JPG_BRIDGE_SCAN_INVALID;
+    }
+    JpgBridgeProgress *next = &transaction.next;
+    const int64_t moved = jpg_reassembly_apparent_lower_bound(next->next_actual);
+    if (moved >= last || next->global_trials >= JPG_REASS_OOO_MAX_TRIALS) {
+      next->phase = JPG_BRIDGE_READY;
+    }
+    else {
+      if (jpg_reassembly_ooo_apparent_available(candidate, moved)) {
+        JpgOOOBridgeChoice trial = {0};
+        const uint64_t checkpoint_epoch = jpg_checkpoint_observed_epoch;
+        const bool found = jpg_reassembly_evaluate_progressive_bridge(candidate,
+            &progress->seed, true, fixed_prefix_blocks, blocks, length,
+            moved, 1, 0, 0, false, &trial);
+        jpg_reassembly_ooo_restore_candidate(candidate, blocks, length);
+        if (transaction.resource_epoch != jpg_decoder_resource_epoch) {
+          return JPG_BRIDGE_SCAN_RESOURCE;
+        }
+        if (checkpoint_epoch != jpg_checkpoint_observed_epoch) {
+          return JPG_BRIDGE_SCAN_PAUSED;
+        }
+        next->global_trials++;
+        if (found && (trial.direct_validates || trial.full_validates
+            || trial.progressive_entropy_complete
+            || (trial.progressive_entropy_supported
+                && trial.progressive_entropy_score < JPG_REASS_PROGRESSIVE_RATE_LIMIT))) {
+          JpgOOOBridgeChoice physical;
+          if (!jpg_bridge_choice_to_physical(candidate, &progress->binding,
+                  &observed, &trial, &physical)) {
+            return JPG_BRIDGE_SCAN_STALE;
+          }
+          JpgOOOBridgeShortlist *previous = jpg_reassembly_bridge_shortlist;
+          jpg_reassembly_bridge_shortlist = &next->shortlist;
+          jpg_reassembly_rank_progressive_bridge(&next->best, &physical);
+          jpg_reassembly_bridge_shortlist = previous;
+        }
+      }
+      next->next_actual = jpg_bridge_next_actual(moved + 1, observed.image_blocks);
+    }
+    if (!jpg_bridge_publish(progress, &transaction, &observed, true)) {
+      return transaction.resource_epoch != jpg_decoder_resource_epoch
+          ? JPG_BRIDGE_SCAN_RESOURCE : JPG_BRIDGE_SCAN_STALE;
+    }
+  }
+  JpgBridgeBinding final;
+  if (!jpg_bridge_capture_binding(candidate, &inputs, &final)
+      || !jpg_bridge_binding_equal(&progress->binding, &final)) {
+    return JPG_BRIDGE_SCAN_STALE;
+  }
+  JpgOOOBridgeChoice result;
+  JpgOOOBridgeShortlist ranks = progress->shortlist;
+  if (!jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+          &progress->best, &result)) {
+    return JPG_BRIDGE_SCAN_STALE;
+  }
+  for (uint32_t i = 0; i < ranks.count; i++) {
+    if (!jpg_bridge_choice_from_physical(candidate, &progress->binding, &final,
+            &progress->shortlist.choices[i], &ranks.choices[i])) {
+      return JPG_BRIDGE_SCAN_STALE;
+    }
+  }
+  *best = result;
+  *shortlist = ranks;
+  return JPG_BRIDGE_SCAN_COMPLETE;
+}
+
 static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
                                   uuid_string_t uuidp,
                                   uuid_string_t uuidc) {
@@ -15583,6 +17865,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
   JpgOOOBridgeShortlist *previous_bridge_shortlist =
       jpg_reassembly_bridge_shortlist;
   JPGReassemblyFallback fallback;
+  JPGReassemblyFallback *previous_fallback = jpg_active_fallback;
   JpgReassemblyRetrySearch *retry_search;
   JpgReassemblyRetrySearch *previous_retry_search = jpg_active_retry_search;
   void *previous_retry_key = jpg_active_retry_key;
@@ -15609,7 +17892,8 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
   retry_search = calloc(1, sizeof(*retry_search));
   check_memory_allocation(retry_search, __LINE__, __FILE__,
                           "jpg reassembly retry search");
-  jpg_load_retry_checkpoint(candidate, retry_search);
+  jpg_load_retry_checkpoint(candidate, retry_search, &fallback);
+  jpg_active_fallback = &fallback;
   jpg_active_retry_search = retry_search;
   jpg_active_retry_key = candidate->carvehashkey;
   jpg_reassembly_materialization_cache = &materialization_cache;
@@ -15627,6 +17911,30 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
   candidate->fastpath = false;
   candidate->newblock = -1;
   inflate_blockvector(candidate->b);
+
+  // Do not preempt an established nested continuation or retry history.
+  bool scatter_active = false;
+  for (uint32_t n = 0; n < 1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES; n++) {
+    scatter_active = scatter_active || retry_search->scatter[n].active;
+  }
+  if (!retry_search->preheader.active && !retry_search->bridge.active
+      && !retry_search->frame_count && !retry_search->replay_started
+      && !forward_progress.active && !scatter_active) {
+    const uint64_t resource = jpg_decoder_resource_epoch;
+    if (jpg_reassembly_try_repeated_span(candidate, retry_search,
+                                         &validates, &validates_to)) {
+      candidate->flavor = VALIDATED;
+      goto done_write_candidate;
+    }
+    if (resource != jpg_decoder_resource_epoch
+        || jpg_reassembly_checkpoint_requested()) {
+      if (!jpg_reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc,
+              &fallback, &validates, &validates_to, &forward_progress)) {
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+      }
+      goto done_do_not_write_candidate;
+    }
+  }
 
   while (1) {
     uint64_t num_blocks;
@@ -15672,7 +17980,39 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
     bool confidence_order = scan_mode == 2;
     bool anchor_scan = scan_mode == 3;
 
+    // Resume the exact inner continuation before cache rebuilds or new trials.
+    if (retry_search->preheader.active) {
+      JpgPreheaderProgress *p = &retry_search->preheader;
+      const JpgPreheaderResult result = jpg_preheader_resume(candidate, &p->seed,
+          (uint32_t)p->inputs.fixed_prefix_blocks, p->mode, p->selected_apparent,
+          p->maximum_start_trials, p, &validates, &validates_to);
+      if (result == JPG_PREHEADER_COMPLETE && p->phase == JPG_PREHEADER_READY) {
+        candidate->flavor = VALIDATED;
+        goto done_write_candidate;
+      }
+      if (result == JPG_PREHEADER_INVALID) {
+        lock_fprintf(stderr, "Invalid JPEG preheader progress; retaining candidate\n");
+        break;
+      }
+      if (result != JPG_PREHEADER_COMPLETE) {
+        if (result == JPG_PREHEADER_STALE) {
+          memset(p, 0, sizeof(*p));
+          memset(&forward_progress, 0, sizeof(forward_progress));
+        }
+        if (!jpg_reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc,
+                &fallback, &validates, &validates_to, &forward_progress)) {
+          jpg_reassembly_defer_search(candidate, &forward_progress);
+        }
+        goto done_do_not_write_candidate;
+      }
+      if (p->mode == JPG_PREHEADER_TWO) {
+        jpg_preheader_forward_complete(candidate, p, &forward_progress);
+        memset(p, 0, sizeof(*p));
+      }
+    }
+
     if (reassembly_check_max_size(work->id, candidate, uuidp, uuidc)) {
+      const uint64_t retry_resource_epoch = jpg_decoder_resource_epoch;
       if (jpg_reassembly_restore_retry(candidate, retry_search, &validates,
                                        &validates_to, false)) {
         gallop = 0;
@@ -15682,6 +18022,15 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
           goto done_write_candidate;
         }
         continue;
+      }
+      if (retry_resource_epoch != jpg_decoder_resource_epoch
+          || jpg_reassembly_checkpoint_requested()) {
+        if (!jpg_reassembly_time_to_checkpoint(
+                work->id, candidate, uuidp, uuidc, &fallback,
+                &validates, &validates_to, &forward_progress)) {
+          jpg_reassembly_defer_search(candidate, &forward_progress);
+        }
+        goto done_do_not_write_candidate;
       }
       if (jpg_reassembly_restore_fallback(candidate, &fallback, &validates,
                                           &validates_to)) {
@@ -15711,6 +18060,22 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
 
     if (blockvector_get_num_blocks(candidate->b) == 0) {
       destroy_candidate(&candidate);
+      goto done_do_not_write_candidate;
+    }
+
+    if (jpg_reassembly_resume_suffix_rollback(
+            candidate, &validates, &validates_to, &forward_progress)) {
+      candidate->flavor = VALIDATED;
+      goto done_write_candidate;
+    }
+    if (jpg_reassembly_checkpoint_requested()
+        && jpg_reassembly_time_to_checkpoint(
+               work->id, candidate, uuidp, uuidc, &fallback,
+               &validates, &validates_to, &forward_progress)) {
+      goto done_do_not_write_candidate;
+    }
+    if (jpg_suffix_rollback_pending(&forward_progress)) {
+      jpg_reassembly_defer_search(candidate, &forward_progress);
       goto done_do_not_write_candidate;
     }
 
@@ -15880,6 +18245,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
         jpg_put_decoder_state(candidate->carvehashkey, &prefix_state);
       }
     }
+    jpg_reassembly_prepare_retained_seed(&prefix_state, oldlength);
     if (jpg_forward_source_matches(candidate, &forward_progress,
                                     num_blocks, oldlength)) {
       baseline_seed_prepared = forward_progress.baseline_seed_prepared;
@@ -16153,6 +18519,31 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
     }
 
     if (!advanced && format_known && have_prefix_state
+        && !prefix_state.is_progressive && prefix_state.huff_checkpoint.valid
+        && !forward_progress.active && !retry_search->preheader.active
+        && !retry_search->bridge.active && !retry_search->frame_count
+        && !retry_search->replay_started) {
+      bool nested_scatter = false;
+      for (size_t n = 0; n < 1 + JPG_REASS_SCATTER_LOOKAHEAD_CHOICES; n++) {
+        nested_scatter = nested_scatter || retry_search->scatter[n].active;
+      }
+      const uint64_t resource = jpg_decoder_resource_epoch;
+      if (!nested_scatter && jpg_reassembly_try_overlap(candidate, retry_search,
+              &validates, &validates_to, structural_prefix_blocks)) {
+        candidate->flavor = VALIDATED;
+        goto done_write_candidate;
+      }
+      if (resource != jpg_decoder_resource_epoch
+          || jpg_reassembly_checkpoint_requested()) {
+        if (!jpg_reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc,
+                &fallback, &validates, &validates_to, &forward_progress)) {
+          jpg_reassembly_defer_search(candidate, &forward_progress);
+        }
+        goto done_do_not_write_candidate;
+      }
+    }
+
+    if (!advanced && format_known && have_prefix_state
         && !prefix_state.is_progressive
         && prefix_state.hidden_boundary_recovery
         && jpg_reassembly_try_hidden_rejected_successor(
@@ -16246,6 +18637,11 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       bool contiguous_tail_probed = false;
       uint32_t first_scan_pass = 0;
       int64_t resume_actual = -1;
+      JPGSuffixRollbackProgress saved_rollback = {0};
+      if (jpg_forward_source_matches(candidate, &forward_progress,
+                                      num_blocks, oldlength)) {
+        saved_rollback = forward_progress.suffix_rollback;
+      }
 
       memset(&choice_before_backward, 0, sizeof(choice_before_backward));
       if (jpg_forward_progress_matches(candidate, &forward_progress,
@@ -16288,6 +18684,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
         memset(&choice_before_backward, 0, sizeof(choice_before_backward));
       }
       memset(&forward_progress, 0, sizeof(forward_progress));
+      forward_progress.suffix_rollback = saved_rollback;
       forward_progress.source_blocks = num_blocks;
       forward_progress.source_length = oldlength;
       forward_progress.source_signature =
@@ -16543,6 +18940,22 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
           trial_shortfall = trial_reaches_end ? 0 : trial_end - validates_to;
           trial_near_end = trial_shortfall <= JPG_REASSEMBLY_BOUNDARY_SLACK;
           trial_wrongblock = jpg_wrongblock_result.detected;
+          const bool restart_tail =
+              have_prefix_state && prefix_state.restart_interval > 0;
+          const bool trial_exposes_prefix_error =
+              jpg_restart_trial_exposes_prefix_error(
+                  validates_to, oldlength, restart_tail);
+          if (jpg_reassembly_debug_candidate(candidate)) {
+            lock_fprintf(stderr,
+                         "[jpgdbg] forward_failure choice=%" PRId64
+                         " vt=%" PRIu64 " retained=%" PRIu64
+                         " wrong=%d method=%s prefix_error=%d\n",
+                         apparent, validates_to, oldlength,
+                         jpg_wrongblock_result.detected ? 1 : 0,
+                         jpg_wrongblock_result.method
+                             ? jpg_wrongblock_result.method : "none",
+                         trial_exposes_prefix_error ? 1 : 0);
+          }
           trial_actual_is_zero =
               filemirror_actual_block_is_zero(scalpel_state.filemirror, actual);
           trial_effectively_reaches_end =
@@ -16566,13 +18979,25 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
               && trial_score_validates_to >=
                      trial_end + 2 * (uint64_t)scalpel_state.blocksize;
 
-          if (natural_tail_start < 0
+          // An earlier restart error can leave the first guessed continuation
+          // inside the corrupt run. After that guess fails, a new physical run
+          // after padding deserves its own complete-tail/rollback test.
+          const bool restart_new_run = restart_tail && trial_exposes_prefix_error
+              && contiguous_tail_probed && natural_tail_start >= 0
+              && apparent > natural_tail_start && actual > 0
+              && !trial_actual_is_zero
+              && jpg_reassembly_tail_starts_physical_run(actual);
+          if ((natural_tail_start < 0 || restart_new_run)
               && (apparent > tail_apparent + 1
                   || actual != tail_actual + 1)
               && !trial_actual_is_zero
-              && validates_to + 1 > accept_threshold) {
+              && (validates_to + 1 > accept_threshold
+                  || trial_exposes_prefix_error)) {
             natural_tail_start = apparent;
             trial_is_natural_tail = true;
+            if (restart_new_run) {
+              contiguous_tail_probed = false;
+            }
           }
 
           if ((trial_has_followon_support
@@ -16595,11 +19020,12 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
               || try_ranked_tail;
           if (!validates && try_complete_tail
               && (!trial_is_natural_tail || !contiguous_tail_probed)
-              && (try_ranked_tail || !trial_is_natural_tail
+              && (try_ranked_tail || !trial_is_natural_tail || restart_tail
                   || !(scalpel_state.blocksize
                            <= JPG_REASS_SMALL_BLOCK_BRIDGE_BYTES
                        && actual > tail_actual + 1))) {
             bool polluted_prefix = false;
+            uint64_t failed_tail_validates_to = UINT64_MAX;
 
             if (trial_is_natural_tail) {
               contiguous_tail_probed = true;
@@ -16608,28 +19034,57 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
             blockvector_set_apparent_blocknumber(candidate->b, num_blocks, -1);
             resize_blockvector(candidate->b, num_blocks);
             blockvector_set_data_length(candidate->b, oldlength);
-            if (jpg_reassembly_try_contiguous_tail_validation(
-                    candidate, &validates, &validates_to,
-                    jpg_reassembly_get_fixed_prefix_blocks(candidate),
-                    num_blocks, oldlength, apparent)) {
+            const uint64_t tail_resource_epoch = jpg_decoder_resource_epoch;
+            if (trial_is_natural_tail && restart_tail
+                && !prefix_state.is_progressive && trial_exposes_prefix_error
+                && jpg_reassembly_try_repeated_run_tail(candidate, &validates,
+                       &validates_to, structural_prefix_blocks, num_blocks,
+                       oldlength, apparent)) {
               candidate->flavor = VALIDATED;
               goto done_write_candidate;
             }
-            polluted_prefix =
-                oldlength > 0 && validates_to < oldlength - 1
-                && jpg_wrongblock_result.detected
-                && jpg_wrongblock_result.method
-                && strcmp(jpg_wrongblock_result.method,
-                          "huffman_trailing_data") == 0;
+            if (tail_resource_epoch != jpg_decoder_resource_epoch
+                || jpg_reassembly_checkpoint_requested()) {
+              jpg_reassembly_defer_search(candidate, &forward_progress);
+              goto done_do_not_write_candidate;
+            }
+            if (jpg_reassembly_try_contiguous_tail_validation_with_failure(
+                    candidate, &validates, &validates_to,
+                    jpg_reassembly_get_fixed_prefix_blocks(candidate),
+                    num_blocks, oldlength, apparent,
+                    &failed_tail_validates_to)) {
+              candidate->flavor = VALIDATED;
+              goto done_write_candidate;
+            }
+            if (tail_resource_epoch != jpg_decoder_resource_epoch) {
+              // Retry from the saved pretrial flags, not a completed-tail flag.
+              jpg_reassembly_defer_search(candidate, &forward_progress);
+              goto done_do_not_write_candidate;
+            }
+            polluted_prefix = jpg_tail_failure_requires_rollback(
+                failed_tail_validates_to, oldlength, restart_tail,
+                trial_exposes_prefix_error);
             if (trial_is_natural_tail && polluted_prefix
                 && num_blocks > structural_prefix_blocks
-                && jpg_reassembly_try_suffix_rollback_tail_validation(
+                && jpg_reassembly_try_suffix_rollback_tail_with_progress(
                        candidate, &validates, &validates_to,
                        structural_prefix_blocks, num_blocks, oldlength,
-                       apparent)) {
+                       apparent, &forward_progress.suffix_rollback)) {
               advanced = true;
               stop_forward_scan = true;
               break;
+            }
+            if (jpg_reassembly_checkpoint_requested()) {
+              // Keep the pretrial ranking flags; only the nested cursor advanced.
+              if (jpg_reassembly_time_to_checkpoint(
+                      work->id, candidate, uuidp, uuidc, &fallback,
+                      &validates, &validates_to, &forward_progress)) {
+                goto done_do_not_write_candidate;
+              }
+            }
+            if (jpg_suffix_rollback_pending(&forward_progress)) {
+              jpg_reassembly_defer_search(candidate, &forward_progress);
+              goto done_do_not_write_candidate;
             }
             resize_blockvector(candidate->b, num_blocks + 1);
             blockvector_set_apparent_blocknumber(candidate->b, num_blocks,
@@ -16759,6 +19214,10 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
               candidate->flavor = VALIDATED;
               goto done_write_candidate;
             }
+            // This outer trial's ranking is complete, even if inner work yields.
+            jpg_forward_save_progress(&forward_progress, scan_pass, actual,
+                natural_tail_start, contiguous_tail_probed, backward_choice_found,
+                &best_choice, &choice_before_backward);
             if (!range_has_eoi
                 && jpg_reassembly_try_preheader_two_run_validation(
                     candidate, &prefix_state, &validates, &validates_to,
@@ -16771,6 +19230,28 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
                   CEILDIV(blockvector_get_data_length(candidate->b),
                           scalpel_state.blocksize));
               goto done_write_candidate;
+            }
+            if (!range_has_eoi) {
+              JpgPreheaderProgress *p = &retry_search->preheader;
+              if (jpg_preheader_result == JPG_PREHEADER_INVALID) {
+                lock_fprintf(stderr, "Invalid JPEG preheader progress; retaining candidate\n");
+                goto preheader_search_invalid;
+              }
+              if (jpg_preheader_result != JPG_PREHEADER_COMPLETE) {
+                if (jpg_preheader_result == JPG_PREHEADER_STALE) {
+                  memset(p, 0, sizeof(*p));
+                  memset(&forward_progress, 0, sizeof(forward_progress));
+                }
+                if (!jpg_reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc,
+                        &fallback, &validates, &validates_to, &forward_progress)) {
+                  jpg_reassembly_defer_search(candidate, &forward_progress);
+                }
+                goto done_do_not_write_candidate;
+              }
+              if (p->active) {
+                jpg_preheader_forward_complete(candidate, p, &forward_progress);
+                memset(p, 0, sizeof(*p));
+              }
             }
             resize_blockvector(candidate->b, num_blocks + 1);
             blockvector_set_apparent_blocknumber(candidate->b, num_blocks,
@@ -17146,13 +19627,9 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
         && !progressive_entry_verify
         && !nearby_baseline_bridge_selected
         && (!baseline_scatter_active || progressive_format)) {
-      uint64_t anchored_bridge_trials = 0;
-      uint64_t global_bridge_trials = 0;
       uint64_t suffix_len = 0;
       int64_t bridge_footer = -1;
-      JpgOOOBridgeChoice best_restart_entry;
       bool tail_has_zero_before_footer = false;
-      bool anchored_bridge_complete = false;
       bool restart_anchor_required =
           have_prefix_state && !prefix_state.is_progressive
           && prefix_state.restart_interval > 0
@@ -17160,7 +19637,6 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
           && !jpg_reassembly_apparent_range_has_restart_marker(
                  natural_tail_start, 2, expected_restart);
 
-      memset(&best_restart_entry, 0, sizeof(best_restart_entry));
       resize_blockvector(candidate->b, num_blocks);
       blockvector_set_data_length(candidate->b, oldlength);
       while (suffix_len < 8
@@ -17178,248 +19654,45 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
             (uint64_t)(bridge_footer - natural_tail_start + 1));
       }
       if (suffix_len > 0 && have_prefix_state) {
-        uint32_t fixed_prefix_blocks =
-            jpg_reassembly_get_fixed_prefix_blocks(candidate);
-        JpgOOOBridgeChoice raw_anchor_best;
-        JpgOOOBridgeChoice raw_anchor_runner_up;
+        JpgBridgeInputs inputs = {0};
+        inputs.fixed_prefix_blocks = jpg_reassembly_get_fixed_prefix_blocks(candidate);
+        inputs.entropy_start = prefix_state.entropy_start;
+        inputs.natural_tail_actual = filemirror_actual_blocknumber(
+            scalpel_state.filemirror, natural_tail_start);
+        inputs.footer_actual = bridge_footer >= 0
+            ? filemirror_actual_blocknumber(scalpel_state.filemirror, bridge_footer) : -1;
+        inputs.suffix_len = suffix_len;
+        inputs.have_prefix_state = have_prefix_state;
+        inputs.progressive = prefix_state.is_progressive;
+        inputs.restart_interval = prefix_state.restart_interval;
+        inputs.have_expected_restart = have_expected_restart;
+        inputs.expected_restart = expected_restart;
+        inputs.tail_has_zero_before_footer = tail_has_zero_before_footer;
+        inputs.restart_anchor_required = restart_anchor_required;
+        jpg_forward_save_choice(&inputs.forward, &best_choice);
 
-        memset(&raw_anchor_best, 0, sizeof(raw_anchor_best));
-        memset(&raw_anchor_runner_up, 0, sizeof(raw_anchor_runner_up));
-
-        // a run ending at a raw JPEG header is a bounded, high-value search;
-        // use it only when the best entropy-supported seam is unambiguous.
-        if (prefix_state.is_progressive) {
-          for (uint64_t run_len = JPG_REASS_OOO_MIN_RUN;
-               run_len <= JPG_REASS_OOO_MAX_RUN;
-               run_len++) {
-            for (int64_t moved_start = 0;
-                 moved_start + (int64_t)run_len <= last_apparent
-                   && anchored_bridge_trials < JPG_REASS_OOO_MAX_TRIALS;
-                 moved_start++) {
-              JpgOOOBridgeChoice trial_bridge;
-
-              if (jpg_reassembly_checkpoint_requested()) {
-                break;
-              }
-              if (jpg_reassembly_raw_anchor_distance(
-                      moved_start, run_len,
-                      JPG_REASS_OOO_ANCHOR_BACKSCAN_BLOCKS)
-                     != 1
-                  || !jpg_reassembly_bridge_candidate_plausible(
-                         moved_start, true)) {
-                continue;
-              }
-              anchored_bridge_trials++;
-              memset(&trial_bridge, 0, sizeof(trial_bridge));
-              if (!jpg_reassembly_evaluate_progressive_bridge(
-                      candidate, &prefix_state, have_prefix_state,
-                      fixed_prefix_blocks, num_blocks, oldlength,
-                      moved_start, run_len, natural_tail_start, suffix_len,
-                      tail_has_zero_before_footer, &trial_bridge)) {
-                continue;
-              }
-              jpg_reassembly_rank_progressive_bridge(&best_bridge,
-                                                     &trial_bridge);
-              if (jpg_reassembly_progressive_bridge_better(
-                      &trial_bridge, &raw_anchor_best)) {
-                raw_anchor_runner_up = raw_anchor_best;
-                raw_anchor_best = trial_bridge;
-              }
-              else if (jpg_reassembly_progressive_bridge_better(
-                           &trial_bridge, &raw_anchor_runner_up)) {
-                raw_anchor_runner_up = trial_bridge;
-              }
-            }
-          }
-          // A baseline bridge that needs the known suffix can have multiple
-          // complete solutions, so compare it with the unanchored candidates.
-          anchored_bridge_complete =
-              raw_anchor_best.found && raw_anchor_runner_up.found
-              && raw_anchor_best.progressive_entropy_supported
-              && raw_anchor_best.progressive_entropy_score
-                     < JPG_REASS_PROGRESSIVE_RATE_LIMIT
-              && raw_anchor_best.boundary.valid
-              && raw_anchor_runner_up.boundary.valid
-              && raw_anchor_best.boundary.normalized
-                     * JPG_REASS_PROGRESSIVE_BOUNDARY_RATIO
-                   < raw_anchor_runner_up.boundary.normalized
-              && jpg_reassembly_progressive_bridge_preferred(
-                     &raw_anchor_best, &best_choice);
-          if (anchored_bridge_complete) {
-            best_bridge = raw_anchor_best;
-          }
+        JpgBridgeScanResult result = jpg_bridge_scan_resume(
+            candidate, &prefix_state, &inputs, &best_choice, &retry_search->bridge,
+            &best_bridge, &best_baseline_entry, &bridge_shortlist);
+        if (result == JPG_BRIDGE_SCAN_INVALID) {
+          // Invalid input/state cannot be repaired by repeatedly queuing it.
+          lock_fprintf(stdout, "JPEG bridge search could not establish consistent "
+                       "input state; retaining the current candidate.\n");
+          jpg_bridge_clear(&retry_search->bridge);
+          break;
         }
-
-        for (uint64_t run_len = JPG_REASS_OOO_MIN_RUN;
-             run_len <= JPG_REASS_OOO_MAX_RUN
-               && !anchored_bridge_complete;
-             run_len++) {
-          for (int64_t moved_start = 0;
-               moved_start + (int64_t)run_len <= last_apparent
-                 && anchored_bridge_trials < JPG_REASS_OOO_MAX_TRIALS;
-               moved_start++) {
-            JpgOOOBridgeChoice trial_bridge;
-            uint64_t anchor_distance;
-
-            if (jpg_reassembly_checkpoint_requested()) {
-              break;
-            }
-            if (restart_anchor_required
-                && !jpg_reassembly_apparent_range_has_restart_marker(
-                       moved_start, run_len, expected_restart)) {
-              continue;
-            }
-            anchor_distance = jpg_reassembly_raw_anchor_distance(
-                moved_start, run_len,
-                JPG_REASS_OOO_ANCHOR_BACKSCAN_BLOCKS);
-            if (anchor_distance == 0) {
-              continue;
-            }
-            if (!jpg_reassembly_bridge_candidate_plausible(
-                    moved_start, prefix_state.is_progressive)) {
-              continue;
-            }
-            anchored_bridge_trials++;
-            memset(&trial_bridge, 0, sizeof(trial_bridge));
-            if (prefix_state.is_progressive) {
-              if (jpg_reassembly_evaluate_progressive_bridge(
-                      candidate, &prefix_state, have_prefix_state,
-                      fixed_prefix_blocks, num_blocks, oldlength,
-                      moved_start, run_len, natural_tail_start, suffix_len,
-                      tail_has_zero_before_footer, &trial_bridge)) {
-                jpg_reassembly_rank_progressive_bridge(&best_bridge,
-                                                       &trial_bridge);
-              }
-            }
-            else if (jpg_reassembly_evaluate_baseline_bridge(
-                         candidate, &prefix_state, have_prefix_state,
-                         fixed_prefix_blocks, num_blocks, oldlength,
-                         moved_start, run_len, natural_tail_start, suffix_len,
-                         &trial_bridge)) {
-              jpg_reassembly_rank_baseline_bridge(&best_bridge,
-                                                  &trial_bridge);
-              jpg_reassembly_rank_baseline_entry(&best_baseline_entry,
-                                                 &trial_bridge);
-              if (restart_anchor_required
-                  && jpg_reassembly_restart_entry_better(
-                         &trial_bridge, &best_restart_entry)) {
-                best_restart_entry = trial_bridge;
-              }
-            }
+        if (result != JPG_BRIDGE_SCAN_COMPLETE) {
+          if (result == JPG_BRIDGE_SCAN_STALE) {
+            jpg_bridge_clear(&retry_search->bridge);
           }
-          anchored_bridge_complete =
-              prefix_state.is_progressive
-                  ? jpg_reassembly_progressive_bridge_conclusive(
-                        &best_bridge)
-                  : best_bridge.direct_validates;
-
-          if (!anchored_bridge_complete) {
-            for (int64_t moved_start = 0;
-                 moved_start + (int64_t)run_len <= last_apparent
-                   && global_bridge_trials < JPG_REASS_OOO_MAX_TRIALS;
-                 moved_start++) {
-              JpgOOOBridgeChoice trial_bridge;
-
-              if (jpg_reassembly_checkpoint_requested()) {
-                break;
-              }
-              if (restart_anchor_required
-                  && !jpg_reassembly_apparent_range_has_restart_marker(
-                         moved_start, run_len, expected_restart)) {
-                continue;
-              }
-              if (jpg_reassembly_raw_anchor_distance(
-                      moved_start, run_len,
-                      JPG_REASS_OOO_ANCHOR_BACKSCAN_BLOCKS)
-                      != 0
-                  || !jpg_reassembly_bridge_candidate_plausible(
-                         moved_start, prefix_state.is_progressive)) {
-                continue;
-              }
-              global_bridge_trials++;
-              memset(&trial_bridge, 0, sizeof(trial_bridge));
-              if (prefix_state.is_progressive) {
-                if (jpg_reassembly_evaluate_progressive_bridge(
-                        candidate, &prefix_state, have_prefix_state,
-                        fixed_prefix_blocks, num_blocks, oldlength,
-                        moved_start, run_len, natural_tail_start, suffix_len,
-                        tail_has_zero_before_footer, &trial_bridge)) {
-                  jpg_reassembly_rank_progressive_bridge(&best_bridge,
-                                                         &trial_bridge);
-                }
-              }
-              else if (jpg_reassembly_evaluate_baseline_bridge(
-                           candidate, &prefix_state, have_prefix_state,
-                           fixed_prefix_blocks, num_blocks, oldlength,
-                           moved_start, run_len, natural_tail_start,
-                           suffix_len, &trial_bridge)) {
-                jpg_reassembly_rank_baseline_bridge(&best_bridge,
-                                                    &trial_bridge);
-                jpg_reassembly_rank_baseline_entry(&best_baseline_entry,
-                                                   &trial_bridge);
-                if (restart_anchor_required
-                    && jpg_reassembly_restart_entry_better(
-                           &trial_bridge, &best_restart_entry)) {
-                  best_restart_entry = trial_bridge;
-                }
-              }
-            }
+          if (jpg_reassembly_checkpoint_requested()
+              && jpg_reassembly_time_to_checkpoint(
+                     work->id, candidate, uuidp, uuidc, &fallback,
+                     &validates, &validates_to, &forward_progress)) {
+            goto done_do_not_write_candidate;
           }
-
-          anchored_bridge_complete =
-              prefix_state.is_progressive
-                  ? jpg_reassembly_progressive_bridge_conclusive(
-                        &best_bridge)
-                  : jpg_reassembly_baseline_bridge_conclusive(
-                        &best_bridge);
-        }
-        if (restart_anchor_required && best_restart_entry.found) {
-          best_bridge = best_restart_entry;
-        }
-        if (!prefix_state.is_progressive && best_bridge.found
-            && scalpel_state.blocksize
-                   < JPG_REASS_BASELINE_SEED_PROBE_BYTES) {
-          int64_t refined_starts[JPG_REASS_BRIDGE_SHORTLIST_SIZE + 1];
-          uint32_t refined_start_count = 0;
-          JpgOOOBridgeChoice refined_bridge = best_bridge;
-
-          refined_starts[refined_start_count++] =
-              refined_bridge.moved_start;
-          if (jpg_reassembly_refine_baseline_bridge_run_length(
-                  candidate, &prefix_state, have_prefix_state,
-                  fixed_prefix_blocks, num_blocks, oldlength,
-                  natural_tail_start, suffix_len, &refined_bridge)
-              && jpg_reassembly_baseline_bridge_better(
-                     &refined_bridge, &best_bridge)) {
-            best_bridge = refined_bridge;
-          }
-          // Refine the other strong entry seams before accepting a complete
-          // suffix-dependent bridge with a shorter displaced run.
-          for (uint32_t rank = 0;
-               rank < bridge_shortlist.entry_only_count; rank++) {
-            bool already_refined = false;
-
-            refined_bridge = bridge_shortlist.entry_only_choices[rank];
-            for (uint32_t i = 0; i < refined_start_count; i++) {
-              if (refined_starts[i] == refined_bridge.moved_start) {
-                already_refined = true;
-                break;
-              }
-            }
-            if (already_refined) {
-              continue;
-            }
-            refined_starts[refined_start_count++] =
-                refined_bridge.moved_start;
-            if (jpg_reassembly_refine_baseline_bridge_run_length(
-                    candidate, &prefix_state, have_prefix_state,
-                    fixed_prefix_blocks, num_blocks, oldlength,
-                    natural_tail_start, suffix_len, &refined_bridge)
-                && jpg_reassembly_baseline_bridge_better(
-                       &refined_bridge, &best_bridge)) {
-              best_bridge = refined_bridge;
-            }
-          }
+          jpg_reassembly_defer_search(candidate, &forward_progress);
+          goto done_do_not_write_candidate;
         }
       }
       if (jpg_reassembly_checkpoint_requested()
@@ -17433,38 +19706,29 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
 
     if (!advanced && format_known && !best_choice.found && natural_tail_start < 0
         && have_prefix_state && prefix_state.is_progressive) {
-      uint64_t bridge_trials = 0;
-
       resize_blockvector(candidate->b, num_blocks);
       blockvector_set_data_length(candidate->b, oldlength);
-      for (int64_t moved_start = 0;
-           moved_start < last_apparent
-             && bridge_trials < JPG_REASS_OOO_MAX_TRIALS;
-           moved_start++) {
-        JpgOOOBridgeChoice trial_bridge;
-
-        if (jpg_reassembly_checkpoint_requested()) {
-          break;
+      JpgBridgeScanResult result = jpg_progressive_ooo_scan_resume(candidate,
+          &prefix_state, jpg_reassembly_get_fixed_prefix_blocks(candidate),
+          &retry_search->bridge, &best_bridge, &bridge_shortlist);
+      if (result == JPG_BRIDGE_SCAN_INVALID) {
+        lock_fprintf(stdout, "JPEG progressive bridge search could not establish "
+                     "consistent input state; retaining the current candidate.\n");
+        jpg_bridge_clear(&retry_search->bridge);
+        break;
+      }
+      if (result != JPG_BRIDGE_SCAN_COMPLETE) {
+        if (result == JPG_BRIDGE_SCAN_STALE) {
+          jpg_bridge_clear(&retry_search->bridge);
         }
-        if (!jpg_reassembly_ooo_apparent_available(candidate, moved_start)) {
-          continue;
+        if (jpg_reassembly_checkpoint_requested()
+            && jpg_reassembly_time_to_checkpoint(
+                   work->id, candidate, uuidp, uuidc, &fallback,
+                   &validates, &validates_to, &forward_progress)) {
+          goto done_do_not_write_candidate;
         }
-        bridge_trials++;
-        memset(&trial_bridge, 0, sizeof(trial_bridge));
-        if (jpg_reassembly_evaluate_progressive_bridge(
-                candidate, &prefix_state, have_prefix_state,
-                jpg_reassembly_get_fixed_prefix_blocks(candidate),
-                num_blocks, oldlength, moved_start, 1, 0, 0, false,
-                &trial_bridge)
-            && (trial_bridge.direct_validates
-                || trial_bridge.full_validates
-                || trial_bridge.progressive_entropy_complete
-                || (trial_bridge.progressive_entropy_supported
-                    && trial_bridge.progressive_entropy_score
-                           < JPG_REASS_PROGRESSIVE_RATE_LIMIT))) {
-          jpg_reassembly_rank_progressive_bridge(&best_bridge,
-                                                 &trial_bridge);
-        }
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+        goto done_do_not_write_candidate;
       }
       if (jpg_reassembly_checkpoint_requested()
           && jpg_reassembly_time_to_checkpoint(
@@ -17651,17 +19915,17 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
         memset(&best_bridge, 0, sizeof(best_bridge));
       }
       global_baseline_search = true;
-      jpg_reassembly_rank_global_baseline_block(
+      bool scan_complete = jpg_reassembly_rank_global_baseline_block(
           candidate, &prefix_state,
           jpg_reassembly_get_fixed_prefix_blocks(candidate),
           num_blocks, oldlength, last_apparent,
-          !baseline_scatter_active, &best_bridge);
-      if (baseline_scatter_active && best_bridge.found
+          !baseline_scatter_active, &retry_search->scatter[0], &best_bridge);
+      if (scan_complete && baseline_scatter_active && best_bridge.found
           && !prefix_state.hidden_boundary_recovery) {
         (void)jpg_reassembly_refine_baseline_scatter_lookahead(
-            candidate, &prefix_state,
+            candidate, &retry_search->scatter[0].seed,
             jpg_reassembly_get_fixed_prefix_blocks(candidate),
-            num_blocks, oldlength, last_apparent, &best_bridge);
+            num_blocks, oldlength, last_apparent, &retry_search->scatter[1], &best_bridge);
         // a rejected seed with no local image baseline must not be replaced by
         // an extreme seam that is only the least-bad unsupported guess.
         baseline_scatter_ambiguous =
@@ -17671,6 +19935,25 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
             && best_bridge.boundary.baseline_mad <= 1.0
             && best_bridge.boundary.normalized
                    > JPG_REASS_BASELINE_UNSUPPORTED_SCORE_LIMIT;
+      }
+      if (jpg_scatter_result == JPG_SCATTER_INVALID) {
+        lock_fprintf(stdout, "JPEG scatter search could not establish consistent "
+                     "input state; retaining the current candidate.\n");
+        memset(retry_search->scatter, 0, sizeof(retry_search->scatter));
+        break;
+      }
+      if (!scan_complete || jpg_scatter_result != JPG_SCATTER_COMPLETE) {
+        if (jpg_scatter_result == JPG_SCATTER_STALE) {
+          memset(retry_search->scatter, 0, sizeof(retry_search->scatter));
+        }
+        if (jpg_reassembly_checkpoint_requested()
+            && jpg_reassembly_time_to_checkpoint(
+                   work->id, candidate, uuidp, uuidc, &fallback,
+                   &validates, &validates_to, &forward_progress)) {
+          goto done_do_not_write_candidate;
+        }
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+        goto done_do_not_write_candidate;
       }
       if (jpg_reassembly_checkpoint_requested()
           && jpg_reassembly_time_to_checkpoint(
@@ -17886,6 +20169,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
           &best_bridge, prefer_bridge ? &bridge_to_commit : NULL,
           &bridge_shortlist, retry_search);
     }
+    const uint64_t retry_resource_epoch = jpg_decoder_resource_epoch;
     if (!advanced
         && jpg_reassembly_retry_alternative_preferred(retry_search)
         && jpg_reassembly_restore_retry(candidate, retry_search,
@@ -17898,12 +20182,25 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       }
       continue;
     }
+    if (!advanced && (retry_resource_epoch != jpg_decoder_resource_epoch
+                      || jpg_reassembly_checkpoint_requested())) {
+      if (!jpg_reassembly_time_to_checkpoint(
+              work->id, candidate, uuidp, uuidc, &fallback,
+              &validates, &validates_to, &forward_progress)) {
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+      }
+      goto done_do_not_write_candidate;
+    }
 
     if (prefer_bridge) {
       bool saved_fallback = false;
+      JpgReassemblyHandoff handoff;
 
       resize_blockvector(candidate->b, num_blocks);
       blockvector_set_data_length(candidate->b, oldlength);
+      jpg_reassembly_handoff_save(candidate, validates, validates_to, &handoff);
+      const uint64_t resource_epoch = jpg_decoder_resource_epoch;
+      const uint64_t checkpoint_epoch = jpg_checkpoint_observed_epoch;
       if (!fallback.pending && have_prefix_state
           && !best_bridge.full_validates
           && !(prefix_state.is_progressive
@@ -17946,6 +20243,25 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
                   bridge_to_commit.suffix_start, bridge_to_commit.suffix_len,
                   false, true, true, NULL))) {
         advanced = true;
+      }
+      const bool interrupted = resource_epoch != jpg_decoder_resource_epoch
+          || checkpoint_epoch != jpg_checkpoint_observed_epoch
+          || (!advanced && jpg_reassembly_checkpoint_requested());
+      if (interrupted) {
+        advanced = false;
+      }
+      jpg_reassembly_handoff_finish(candidate, &validates, &validates_to,
+                                    &handoff, advanced);
+      if (interrupted) {
+        if (saved_fallback) {
+          jpg_reassembly_clear_fallback(&fallback);
+        }
+        if (!jpg_reassembly_time_to_checkpoint(
+                work->id, candidate, uuidp, uuidc, &fallback,
+                &validates, &validates_to, &forward_progress)) {
+          jpg_reassembly_defer_search(candidate, &forward_progress);
+        }
+        goto done_do_not_write_candidate;
       }
       if (!advanced && saved_fallback) {
         jpg_reassembly_clear_fallback(&fallback);
@@ -18185,6 +20501,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       continue;
     }
 
+    const uint64_t terminal_retry_resource_epoch = jpg_decoder_resource_epoch;
     if (jpg_reassembly_restore_retry(candidate, retry_search, &validates,
                                      &validates_to, false)) {
       gallop = 0;
@@ -18196,6 +20513,15 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       continue;
     }
 
+    if (terminal_retry_resource_epoch != jpg_decoder_resource_epoch
+        || jpg_reassembly_checkpoint_requested()) {
+      if (!jpg_reassembly_time_to_checkpoint(
+              work->id, candidate, uuidp, uuidc, &fallback,
+              &validates, &validates_to, &forward_progress)) {
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+      }
+      goto done_do_not_write_candidate;
+    }
     if (jpg_reassembly_restore_fallback(candidate, &fallback, &validates,
                                         &validates_to)) {
       gallop = 0;
@@ -18235,6 +20561,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
       }
     }
 
+    jpg_preheader_result = JPG_PREHEADER_COMPLETE;
     if (format_known && have_prefix_state
         && !prefix_state.is_progressive
         && jpg_reassembly_try_preheader_tail_validation(
@@ -18247,6 +20574,21 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
                          CEILDIV(blockvector_get_data_length(candidate->b),
                                  scalpel_state.blocksize));
       goto done_write_candidate;
+    }
+    if (jpg_preheader_result == JPG_PREHEADER_INVALID) {
+      lock_fprintf(stderr, "Invalid JPEG preheader progress; retaining candidate\n");
+      break;
+    }
+    if (jpg_preheader_result != JPG_PREHEADER_COMPLETE) {
+      if (jpg_preheader_result == JPG_PREHEADER_STALE) {
+        memset(&retry_search->preheader, 0, sizeof(retry_search->preheader));
+        memset(&forward_progress, 0, sizeof(forward_progress));
+      }
+      if (!jpg_reassembly_time_to_checkpoint(work->id, candidate, uuidp, uuidc,
+              &fallback, &validates, &validates_to, &forward_progress)) {
+        jpg_reassembly_defer_search(candidate, &forward_progress);
+      }
+      goto done_do_not_write_candidate;
     }
     if (jpg_reassembly_checkpoint_requested()
         && jpg_reassembly_time_to_checkpoint(
@@ -18285,6 +20627,7 @@ static inline void jpg_reassembly(ThreadWork *work, CarveInfo **c,
     break;
   }
 
+preheader_search_invalid:
   if (! scalpel_state.write_promising) {
     destroy_candidate(&candidate);
     goto done_do_not_write_candidate;
@@ -18314,6 +20657,7 @@ done_write_candidate:
 done_do_not_write_candidate:
 done:
   jpg_reassembly_clear_fallback(&fallback);
+  jpg_active_fallback = previous_fallback;
   jpg_reassembly_clear_retry_search(retry_search);
   free(retry_search);
   jpg_active_retry_search = previous_retry_search;

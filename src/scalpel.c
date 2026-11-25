@@ -74,6 +74,7 @@ static void initialize_AI(const char *scalpel3_home);
 
 // Canonical -Y provider request; CoreML MoDiCo aliases are retained separately.
 static char onnx_provider_cli[64];
+static bool write_inprogress_override;
 
 typedef enum {
   MODICO_COREML_MODEL_DEFAULT = 0,
@@ -112,7 +113,7 @@ static void usage(void) {
                "file carving patterns, which include headers, footers, and other information.\n\n"
 
                "Usage: scalpel3 [-a] [-A secs] [-b] [-B] [-c] [-C] [-d]\n"
-               "                [-D disposition:filetype[,filetype]...] [-e #] [-F secs] [-g #] [-G #] [-h]\n"
+               "                [-D disposition:filetype[,filetype]...] [-E] [-e #] [-F secs] [-g #] [-G #] [-h]\n"
                "                [-H block-validation|header-footer] [-i #] [-I secs] [-j #] [-k #] [-L] [-m]\n"
                "                [-M] [-n] [-o scalpel_output_dir] [-O] [-p] [-P] [-q clustersize] [-R]\n"
                "                [-r #] [-s #] [-S] [-t #] [-u #] [-U filetype[,filetype]...] [-v] [-V] [-w] [-x]\n"
@@ -146,6 +147,10 @@ static void usage(void) {
                "    -D reassembly:PNG,GIF. This option may be repeated. Its settings are checkpointed and cannot\n"
                "    be changed during restore.\n"
 
+               "-E  Recover complete physically contiguous files with non-block-aligned headers for supported types.\n"
+               "    Write UNALIGNED outputs and byte-range records without covering source blocks. May recover embedded\n"
+               "    files. Default is off. The setting is checkpointed; do not repeat it with -R.\n"
+
                "-e  Override detected number of physical CPU cores. scalpel3 detects the number of physical CPU cores for\n"
                "    determining thread pool sizes. On systems with hyperthreading, it may be beneficial to increase the number\n"
                "    of perceived CPU cores using -e. On Apple Silicon systems, the number of performance cores is used to size\n"
@@ -155,9 +160,9 @@ static void usage(void) {
                "    number of seconds in the fragmented reassembly phase of execution. This option is not checkpointed\n"
                "    and must be specified on every execution where this behavior is desired.\n"
 
-               "-g  Set reassembly gallop factor.\n"
+               "-g  Set reassembly gallop factor: 0 (disabled) or a power of 2 through 256.\n"
 
-               "-G  Set reassembly gallop limit.\n"
+               "-G  Set reassembly gallop limit: 0 or a power of 2 through 65536 blocks, at least the factor.\n"
 
                "-h  Display this help message and then exit.\n"
 
@@ -191,9 +196,9 @@ static void usage(void) {
 
 	       "-P  Write INPROGRESS files on every checkpoint.  The default is only to write INPROGRESS when this is\n"
 	       "    requested via IPC (e.g., scalpel3-ctl -c).  This is primarily for debugging, as it adds substantial\n"
-	       "    overhead.\n"
+	       "    overhead. Explicit -P also enables this on restore; otherwise the saved setting is retained.\n"
 
-               "-q  Specify block/cluster size. Default is 512 bytes.\n"
+               "-q  Specify block/cluster size: 512 through 1048576 bytes, divisible by 512. Default is 512 bytes.\n"
 
                "-R  Resume from checkpoint.\n"
 
@@ -307,7 +312,10 @@ static void parse_filetype_filter_arg(const char *arg, bool *filter,
       lock_fprintf(stderr, "%s", BLACK);
       exit(-1);
     }
-    pos = delimiter ? delimiter + 1 : end;
+    if (! delimiter) {
+      break;
+    }
+    pos = delimiter + 1;
   }
 }
 
@@ -454,7 +462,7 @@ static void process_command_line_args(int argc, char *argv[]) {
 
   lock_fprintf(stderr, "%s", RED);
 
-  while ((i = getopt(argc, argv, "+aA:BbcCdD:e:F:g:G:hH:i:I:j:k:LmMnNo:OpPq:r:Rs:St:u:U:vVwxy:Y:z:")) != -1) {
+  while ((i = getopt(argc, argv, "+aA:BbcCdD:Ee:F:g:G:hH:i:I:j:k:LmMnNo:OpPq:r:Rs:St:u:U:vVwxy:Y:z:")) != -1) {
     switch (i) {
     case 'a':
       scalpel_state.reduce_aggressive_allocation = true;
@@ -499,6 +507,11 @@ static void process_command_line_args(int argc, char *argv[]) {
       cp_restricted = true;
       break;
 
+    case 'E':
+      scalpel_state.mode_unaligned = true;
+      cp_restricted = true;
+      break;
+
     case 'e':
       if (! parse_bounded_uint64(optarg, 1, 65536, &parsed)) {
         lock_fprintf(stderr, "\nERROR: Invalid # of CPU cores for -e command line option.\n");
@@ -518,9 +531,10 @@ static void process_command_line_args(int argc, char *argv[]) {
       break;
 
     case 'g':
-      if (! parse_bounded_uint64(optarg, 0, UINT64_MAX, &parsed)
+      if (! parse_bounded_uint64(optarg, 0, SCALPEL_MAX_GALLOP_FACTOR, &parsed)
           || (parsed && (parsed & (parsed - 1)))) {
-        lock_fprintf(stderr, "\nERROR: Gallop factor for -g command line option must be a power of 2.\n");
+        lock_fprintf(stderr, "\nERROR: Gallop factor for -g must be 0 or a power of 2 through %" PRIu64 ".\n",
+                     SCALPEL_MAX_GALLOP_FACTOR);
         lock_fprintf(stderr, "%s", BLACK);
         exit(-1);
       }
@@ -530,9 +544,10 @@ static void process_command_line_args(int argc, char *argv[]) {
       break;
 
     case 'G':
-      if (! parse_bounded_uint64(optarg, 0, UINT64_MAX, &parsed)
+      if (! parse_bounded_uint64(optarg, 0, SCALPEL_MAX_GALLOP_LIMIT, &parsed)
           || (parsed && (parsed & (parsed - 1)))) {
-        lock_fprintf(stderr, "\nERROR: Gallop limit for -G command line option must be a power of 2.\n");
+        lock_fprintf(stderr, "\nERROR: Gallop limit for -G must be 0 or a power of 2 through %" PRIu64 " blocks.\n",
+                     SCALPEL_MAX_GALLOP_LIMIT);
         lock_fprintf(stderr, "%s", BLACK);
         exit(-1);
       }
@@ -655,14 +670,16 @@ static void process_command_line_args(int argc, char *argv[]) {
 
     case 'P':
       scalpel_state.write_inprogress = true;
+      write_inprogress_override = true;
       break;
 
     case 'q':
-      if (! parse_bounded_uint64(optarg, 512, UINT64_C(1024) * 1024 * 1024,
+      if (! parse_bounded_uint64(optarg, 512, SCALPEL_MAX_BLOCK_SIZE,
                                  &parsed)
           || parsed % 512) {
         lock_fprintf(stderr, "\nERROR: Invalid blocksize \"%s\" for -q command line option. Blocksize must be\n"
-                             "at least 512 bytes and divisible by 512.\n", optarg);
+                             "512 through %" PRIu32 " bytes and divisible by 512.\n",
+                     optarg, SCALPEL_MAX_BLOCK_SIZE);
         lock_fprintf(stderr, "%s", BLACK);
         exit(-1);
       }
@@ -1139,6 +1156,11 @@ void initialize_state(int argc, char *argv[]) {
   scalpel_state.exit_after_val_gap = EXIT_AFTER_VAL_GAP;
   scalpel_state.block_validation_complete = false;
   scalpel_state.contiguous_recovery_complete = false;
+  scalpel_state.mode_unaligned = false;
+  scalpel_state.unaligned_complete = false;
+  scalpel_state.unaligned_type = 0;
+  scalpel_state.unaligned_after = 0;
+  scalpel_state.unaligned_files = 0;
   scalpel_state.F1_initiated = false;
   scalpel_state.F2_initiated = false;
   scalpel_state.neon = 0;
@@ -1403,15 +1425,15 @@ static void initialize_AI(const char *scalpel3_home) {
   // it) and never excludes a block. If no exported model exists for this
   // image's block size, or the class-name map is missing/mismatched, MoDiCo
   // is disabled and Scalpel runs exactly as before (vanilla).
-  scalpel_state.modico_enabled = false;
-  scalpel_state.modico_spec_to_class = NULL;
-  scalpel_state.modico_num_specs = 0;
-
   if (scalpel_state.restore_from_checkpoint) {
     scalpel_log("MoDiCo setup skipped during checkpoint restore; block "
                 "classification state is restored from checkpoint data.\n");
     return;
   }
+
+  scalpel_state.modico_enabled = false;
+  scalpel_state.modico_spec_to_class = NULL;
+  scalpel_state.modico_num_specs = 0;
 
   // MoDiCo is enabled by default on every provider, including cpu; -y false (or the
   // SCALPEL3_NO_MODICO environment variable) disables it
@@ -1744,8 +1766,8 @@ int main(int argc, char *argv[]) {
 
   scalpel_log("Command line: %s\n", cmdline);
 
-  // this has to happen after init of scalpel_state
-  if (! scalpel_state.disable_backtrace) {
+  // Fresh runs can install handlers now; restores first need the saved -n setting.
+  if (! scalpel_state.restore_from_checkpoint && ! scalpel_state.disable_backtrace) {
     initialize_crash_reporting();
   }
 
@@ -1783,6 +1805,36 @@ int main(int argc, char *argv[]) {
   lock_fprintf(stdout, "Locking output directory.\n");
   lock_output_directory();
 
+  sprinthex(sha256hex, (char *)scalpel_state.sha256, 32, false);
+  if (scalpel_state.restore_from_checkpoint) {
+    frame_message("ATTEMPTING TO RESTART FROM CHECKPOINT");
+    restore_checkpointed_scalpel_state();
+    // Saved settings are authoritative except for explicitly permitted CLI overrides.
+    if (write_inprogress_override) {
+      scalpel_state.write_inprogress = true;
+    }
+    if (NC > 0 || max_filemirror_threads_override) {
+      scalpel_state.max_filemirror_threads = max_filemirror_threads_override
+                                               ? (int32_t)max_filemirror_threads_override : NC;
+    }
+    if (NC > 0 || max_reassembly_threads_override) {
+      scalpel_state.max_reassembly_threads = max_reassembly_threads_override
+                                               ? (int32_t)max_reassembly_threads_override : NC;
+    }
+    if (NC > 0 || max_search_threads_override) {
+      scalpel_state.max_search_threads = max_search_threads_override
+                                           ? (int32_t)max_search_threads_override : NC;
+    }
+    if (NC > 0 || max_validation_threads_override) {
+      scalpel_state.max_validation_threads = max_validation_threads_override
+                                               ? (int32_t)max_validation_threads_override : NC;
+    }
+    resolve_carve_window(&s);
+    if (! scalpel_state.disable_backtrace) {
+      initialize_crash_reporting();
+    }
+  }
+
   initialize_AI(scalpel3_home);
   restore_crash_handlers("AI initialization");
 
@@ -1805,15 +1857,7 @@ int main(int argc, char *argv[]) {
   lock_fprintf(stdout, "Creating audit file.\n");
   open_audit_file();
 
-  sprinthex(sha256hex, (char *)scalpel_state.sha256, 32, false);
   scalpel_log("SHA256 of scalpel3 executable is %s.\n", sha256hex);
-
-  if (scalpel_state.restore_from_checkpoint) {
-    frame_message("ATTEMPTING TO RESTART FROM CHECKPOINT");
-    // get checkpointed scalpel state before proceeding with CP restoration
-    restore_checkpointed_scalpel_state();
-    resolve_carve_window(&s);
-  }
 
   scalpel_log("Backtrace on crash is %s.\n", scalpel_state.disable_backtrace ? "OFF" : "ON");
 
@@ -1929,6 +1973,10 @@ int main(int argc, char *argv[]) {
 	      (double)atomic_load_explicit(&random_read_wait, memory_order_acquire) / 1e9, (double)random_write_wait / 1e9,
 	      (double)total_wait / 1e9, atomic_load_explicit(&scalpel_state.validated_files, memory_order_acquire),
 	      atomic_load_explicit(&scalpel_state.files_written, memory_order_acquire));
+
+  if (scalpel_state.mode_unaligned) {
+    scalpel_log("Complete unaligned files               = %" PRIu64 ".\n", scalpel_state.unaligned_files);
+  }
 
   if (! atomic_load_explicit(&TAKE_CHECKPOINT_AND_EXIT, memory_order_acquire)
       || ! atomic_load_explicit(&RESTARTABLE_CHECKPOINT_AVAILABLE, memory_order_acquire)) {

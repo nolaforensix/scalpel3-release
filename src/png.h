@@ -120,7 +120,7 @@ static inline bool png_try_complete_contiguous(char *data,
 // When direct_state is non-NULL, reads/writes state fields directly.
 // When direct_state is NULL, uses carvehashkey to access the hash table.
 struct PNGCarveState;  // forward declaration for the prototype below
-static inline void png_validate_core(char *data,
+static inline bool png_validate_core(char *data,
 				     uint64_t length,
 				     bool *validates,
 				     uint64_t *validates_to,
@@ -177,11 +177,20 @@ static inline bool png_no_carve(char *data,
 
 typedef struct PNGBlockState {
   uint8_t  num_idat_markers;   // count of "IDAT" markers found
-  uint32_t idat_offsets[PNG_BLOCK_MAX_MARKERS]; // byte offsets within block
   bool     has_iend;           // block contains "IEND" marker
   uint32_t iend_offset;        // byte offset of "IEND" within block
   uint32_t block_crc;          // CRC32 of raw block data (for crc32_combine)
+  uint32_t idat_offsets[];     // only the discovered markers, with no interior pointers
 } PNGBlockState;
+
+// Keep the existing checkpoint representation independent of compact in-memory storage.
+typedef struct PNGBlockStateDisk {
+  uint8_t num_idat_markers;
+  uint32_t idat_offsets[PNG_BLOCK_MAX_MARKERS];
+  bool has_iend;
+  uint32_t iend_offset;
+  uint32_t block_crc;
+} PNGBlockStateDisk;
 
 // ---- Global CRC hash table for IDAT algebraic solver ----
 // Maps CRC32 to lists of actual block numbers.  Built lazily under a mutex and
@@ -210,6 +219,8 @@ typedef struct PNGGapWindowTable {
   uint32_t count;
   uint32_t M;
   uint64_t universe_hash;
+  int64_t build_next_start;
+  XXH3_state_t *build_hash;
 } PNGGapWindowTable;
 
 typedef struct PNGCrcEntry {
@@ -218,10 +229,10 @@ typedef struct PNGCrcEntry {
   /* Cached structural data from PNGBlockState — populated at table build
    * time so the solver never needs block_get_state() or disk reads. */
   uint8_t  num_idat_markers;
-  uint32_t idat_offsets[PNG_BLOCK_MAX_MARKERS];
   bool     has_iend;
   uint32_t iend_offset;
   struct PNGCrcEntry *next;
+  uint32_t idat_offsets[];
 } PNGCrcEntry;
 
 typedef struct PNGMarkerEntry {
@@ -238,10 +249,18 @@ typedef struct PNGCrcHashTable {
   unsigned char *actual_valid;
   int64_t actual_count;
   int64_t apparent_count;
-  PNGGapWindowTable *gap_windows[PNG_GAP_INDEX_MAX_M + 1];
+  _Atomic(PNGGapWindowTable *) gap_windows[PNG_GAP_INDEX_MAX_M + 1];
+  PNGGapWindowTable *pending_gap_windows[PNG_GAP_INDEX_MAX_M + 1];
   PNGMarkerEntry **marker_buckets;
   PNGMarkerEntry *marker_pool;
   uint64_t marker_count;
+  // Unpublished index construction survives cooperative checkpoint pauses.
+  int64_t build_next_actual;
+  int64_t build_skipped_covered;
+  uint64_t marker_build_count;
+  uint32_t marker_build_bucket;
+  uint8_t marker_build_phase;
+  PNGCrcEntry *marker_build_entry;
 } PNGCrcHashTable;
 
 static inline bool png_crc_inverse_for_len(z_off_t len, uint32_t inv[32]);
@@ -330,6 +349,8 @@ typedef struct BBKFillInfo {
 } BBKFillInfo;
 
 static PNGCrcHashTable *png_global_crc_table = NULL;
+static PNGCrcHashTable *png_pending_crc_table = NULL;
+static uint32_t png_pending_crc_needleidx = UINT32_MAX;
 static uint32_t png_crc_table_needleidx = UINT32_MAX;
 static atomic_ullong png_crc_table_epoch;
 static pthread_mutex_t png_crc_table_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -341,17 +362,21 @@ typedef struct PNGCarveState PNGCarveState;
 typedef struct PNGSolverContext PNGSolverContext;
 static inline void png_solver_ctx_free(PNGSolverContext **ctx);
 static inline PNGSolverContext *png_solver_ctx_clone(const PNGSolverContext *ctx);
+static inline bool png_index_lock(pthread_mutex_t *lock);
 // P1 forward: needed by png_bbk_single_swap_solve for algebraic pre-filter.
 static inline uint32_t png_get_block_crc(int64_t apparent_block,
                                           uint32_t needleidx,
                                           bool *ok);
 
-static inline void png_crc_table_insert(PNGCrcHashTable *ht,
+static inline bool png_crc_table_insert(PNGCrcHashTable *ht,
                                          uint32_t crc, int64_t actual,
                                          const PNGBlockState *bs) {
   uint32_t idx = crc % PNG_CRC_HASH_BUCKETS;
-  PNGCrcEntry *e = (PNGCrcEntry *)malloc(sizeof(PNGCrcEntry));
-  if (!e) return;
+  size_t markers = bs ? bs->num_idat_markers : 0;
+  PNGCrcEntry *e = malloc(sizeof(*e) + markers * sizeof(e->idat_offsets[0]));
+  if (!e) {
+    return false;
+  }
   e->crc = crc;
   e->actual_block = actual;
   if (bs) {
@@ -369,6 +394,25 @@ static inline void png_crc_table_insert(PNGCrcHashTable *ht,
   e->next = ht->buckets[idx];
   ht->buckets[idx] = e;
   ht->total_entries++;
+  return true;
+}
+
+// Index owners poll while building; waiters must also yield without acquiring
+// the lock. A checkpoint leaves partial indexes private until construction resumes.
+static inline bool png_index_lock(pthread_mutex_t *lock) {
+  const struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+  while (!atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+    int rc = pthread_mutex_trylock(lock);
+    if (rc == 0) {
+      return true;
+    }
+    if (rc != EBUSY) {
+      MUTEX_ERROR_CHECK(rc, __LINE__, __FILE__);
+      return false;
+    }
+    nanosleep(&pause, NULL);
+  }
+  return false;
 }
 
 static inline void png_gap_window_table_free(PNGGapWindowTable *gt) {
@@ -377,6 +421,7 @@ static inline void png_gap_window_table_free(PNGGapWindowTable *gt) {
   }
   free(gt->buckets);
   free(gt->pool);
+  XXH3_freeState(gt->build_hash);
   free(gt);
 }
 
@@ -402,7 +447,9 @@ static inline void png_crc_table_free(PNGCrcHashTable *ht) {
     }
   }
   for (uint32_t m = 0; m <= PNG_GAP_INDEX_MAX_M; m++) {
-    png_gap_window_table_free(ht->gap_windows[m]);
+    png_gap_window_table_free(atomic_load_explicit(&ht->gap_windows[m],
+        memory_order_acquire));
+    png_gap_window_table_free(ht->pending_gap_windows[m]);
   }
   png_crc_marker_index_free(ht);
   free(ht->actual_crc);
@@ -449,58 +496,85 @@ static inline PNGMarkerEntry *png_crc_marker_next(PNGMarkerEntry *prev,
   return m;
 }
 
-static inline void png_crc_marker_index_build(PNGCrcHashTable *ht) {
-  uint64_t count = 0;
-
+static inline bool png_crc_marker_index_build(PNGCrcHashTable *ht) {
   if (!ht) {
-    return;
+    return false;
   }
-
-  png_crc_marker_index_free(ht);
-
-  for (uint32_t b = 0; b < PNG_CRC_HASH_BUCKETS; b++) {
-    for (PNGCrcEntry *e = ht->buckets[b]; e; e = e->next) {
-      count += e->num_idat_markers;
-      if (e->has_iend) {
-        count++;
+  if (ht->marker_build_phase == 0) {
+    while (ht->marker_build_bucket < PNG_CRC_HASH_BUCKETS
+           || ht->marker_build_entry) {
+      if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+        return false;
       }
+      if (!ht->marker_build_entry) {
+        ht->marker_build_entry = ht->buckets[ht->marker_build_bucket++];
+        if (!ht->marker_build_entry) {
+          continue;
+        }
+      }
+      PNGCrcEntry *e = ht->marker_build_entry;
+      ht->marker_build_count += e->num_idat_markers;
+      if (e->has_iend) {
+        ht->marker_build_count++;
+      }
+      ht->marker_build_entry = e->next;
     }
+    ht->marker_build_phase = 1;
   }
-  if (count == 0) {
-    return;
+  if (ht->marker_build_phase == 1) {
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+      return false;
+    }
+    if (ht->marker_build_count == 0) {
+      ht->marker_build_phase = 3;
+      return true;
+    }
+    if (ht->marker_build_count > SIZE_MAX / sizeof(PNGMarkerEntry)) {
+      return false;
+    }
+    ht->marker_buckets = calloc(PNG_MARKER_BUCKETS, sizeof(PNGMarkerEntry *));
+    ht->marker_pool = malloc((size_t)ht->marker_build_count * sizeof(PNGMarkerEntry));
+    if (!ht->marker_buckets || !ht->marker_pool) {
+      png_crc_marker_index_free(ht);
+      return false;
+    }
+    ht->marker_build_bucket = 0;
+    ht->marker_build_phase = 2;
   }
-
-  ht->marker_buckets = (PNGMarkerEntry **)calloc(PNG_MARKER_BUCKETS,
-      sizeof(PNGMarkerEntry *));
-  ht->marker_pool = (PNGMarkerEntry *)malloc(
-      (size_t)count * sizeof(PNGMarkerEntry));
-  if (!ht->marker_buckets || !ht->marker_pool) {
-    png_crc_marker_index_free(ht);
-    return;
-  }
-
-  uint64_t out = 0;
-  for (uint32_t b = 0; b < PNG_CRC_HASH_BUCKETS; b++) {
-    for (PNGCrcEntry *e = ht->buckets[b]; e; e = e->next) {
-      for (uint8_t mi = 0; mi < e->num_idat_markers && out < count; mi++) {
-        PNGMarkerEntry *m = &ht->marker_pool[out++];
+  if (ht->marker_build_phase == 2) {
+    while (ht->marker_build_bucket < PNG_CRC_HASH_BUCKETS
+           || ht->marker_build_entry) {
+      if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+        return false;
+      }
+      if (!ht->marker_build_entry) {
+        ht->marker_build_entry = ht->buckets[ht->marker_build_bucket++];
+        if (!ht->marker_build_entry) {
+          continue;
+        }
+      }
+      PNGCrcEntry *e = ht->marker_build_entry;
+      for (uint8_t mi = 0; mi < e->num_idat_markers; mi++) {
+        PNGMarkerEntry *m = &ht->marker_pool[ht->marker_count++];
         m->offset = e->idat_offsets[mi];
         m->entry = e;
         uint32_t idx = m->offset % PNG_MARKER_BUCKETS;
         m->next = ht->marker_buckets[idx];
         ht->marker_buckets[idx] = m;
       }
-      if (e->has_iend && out < count) {
-        PNGMarkerEntry *m = &ht->marker_pool[out++];
+      if (e->has_iend) {
+        PNGMarkerEntry *m = &ht->marker_pool[ht->marker_count++];
         m->offset = e->iend_offset;
         m->entry = e;
         uint32_t idx = m->offset % PNG_MARKER_BUCKETS;
         m->next = ht->marker_buckets[idx];
         ht->marker_buckets[idx] = m;
       }
+      ht->marker_build_entry = e->next;
     }
+    ht->marker_build_phase = 3;
   }
-  ht->marker_count = out;
+  return true;
 }
 
 #define PNG_BBK_EXACT_ITER_CAP 50000000ULL
@@ -525,6 +599,7 @@ static inline void png_crc_marker_index_build(PNGCrcHashTable *ht) {
 // struct overhead is currently 256 * 3 * 8 B = 6 KiB per PNGCarveState,
 // which is acceptable but scales linearly with the bound.
 #define PNG_BBK_EXACT_MAX_FILL 256U
+#define PNG_BBK_RESUME_BINDING_TAG (-2)
 // PNG_BBK_SUFFIX_TRY_LIMIT was 8 — if more than 8 distinct suffix
 // candidates (per their stored IDAT CRC) existed in the hash table, only
 // the first 8 were tried and the rest were silently dropped.  Same rule:
@@ -666,7 +741,8 @@ static inline bool png_bbk_resume_matches(PNGCarveState *local,
                                            uint64_t bbk_crc_len,
                                            uint32_t bbk_stored_crc,
                                            const uint32_t *fill_pos,
-                                           uint32_t n_fill);
+                                           uint32_t n_fill,
+                                           uint64_t universe_hash);
 static inline bool png_bbk_resume_load(PNGCarveState *local,
                                         uint32_t *depth,
                                         bool *at_leaf,
@@ -690,9 +766,14 @@ static inline void png_bbk_resume_save(PNGCarveState *local,
                                         uint64_t iter_count,
                                         const int64_t *next_flat,
                                         const int64_t *chosen_flat,
-                                        const int64_t *chosen_blocks);
+                                        const int64_t *chosen_blocks,
+                                        uint64_t universe_hash);
 static inline PNGGapWindowTable *png_gap_window_table_get(
     PNGCrcHashTable *ht, uint32_t M);
+static inline PNGGapWindowTable *png_gap_window_table_get_checked(
+    PNGCrcHashTable *ht, uint32_t M, bool *retry_needed);
+static inline int png_bbk_verify_chunk(CarveInfo *candidate,
+    uint64_t idat_start, uint64_t crc_length, uint32_t stored_crc);
 
 static inline bool png_bbk_verify_crc(CarveInfo *candidate,
                                        uint64_t idat_start,
@@ -700,7 +781,8 @@ static inline bool png_bbk_verify_crc(CarveInfo *candidate,
                                        uint32_t bbk_stored_crc) {
   const char *vd = blockvector_get_data_pointer(candidate->b);
   uint64_t vdl = blockvector_get_data_length(candidate->b);
-  if (!vd || idat_start + bbk_crc_len > vdl) {
+  if (!vd || idat_start > vdl || bbk_crc_len > vdl - idat_start
+      || bbk_crc_len > UINT_MAX) {
     return false;
   }
   uint32_t vc = crc32(0, NULL, 0);
@@ -833,9 +915,11 @@ static inline int png_bbk_contiguous_run_solve(CarveInfo *candidate,
   }
 
   uint32_t needed_run_crc = png_crc_apply_inverse(inv, unknown_target);
-  PNGGapWindowTable *runs = png_gap_window_table_get(ht, n_fill);
+  bool retry_needed = false;
+  PNGGapWindowTable *runs = png_gap_window_table_get_checked(
+      ht, n_fill, &retry_needed);
   if (!runs) {
-    return 0;
+    return retry_needed ? -1 : 0;
   }
 
   int64_t apparent[PNG_GAP_INDEX_MAX_M];
@@ -865,8 +949,14 @@ static inline int png_bbk_contiguous_run_solve(CarveInfo *candidate,
           suffix_start_nb + fill_pos[i]);
     }
 
-    if (png_bbk_verify_crc(candidate, idat_start,
-            bbk_crc_len, bbk_stored_crc)) {
+    int verified = png_bbk_verify_chunk(candidate, idat_start,
+        bbk_crc_len, bbk_stored_crc);
+    if (verified < 0) {
+      png_bbk_restore_fill_positions(candidate, suffix_start_nb, fill_pos,
+          n_fill, last_block);
+      return -1;
+    }
+    if (verified > 0) {
       if (scalpel_state.mode_verbose) {
         lock_fprintf(stdout,
             "%sPNG BBK RUN: n_fill=%u start_actual=%" PRId64 "%s\n",
@@ -958,9 +1048,11 @@ static inline int png_bbk_contiguous_run_scan_solve(CarveInfo *candidate,
     }
   }
 
-  PNGGapWindowTable *runs = png_gap_window_table_get(ht, n_fill);
+  bool retry_needed = false;
+  PNGGapWindowTable *runs = png_gap_window_table_get_checked(
+      ht, n_fill, &retry_needed);
   if (!runs) {
-    return 0;
+    return retry_needed ? -1 : 0;
   }
 
   uint64_t last_overlap_end = 0;
@@ -1016,8 +1108,14 @@ static inline int png_bbk_contiguous_run_scan_solve(CarveInfo *candidate,
             suffix_start_nb + fill_pos[i]);
       }
 
-      if (png_bbk_verify_crc(candidate, idat_start,
-              bbk_crc_len, bbk_stored_crc)) {
+      int verified = png_bbk_verify_chunk(candidate, idat_start,
+          bbk_crc_len, bbk_stored_crc);
+      if (verified < 0) {
+        png_bbk_restore_fill_positions(candidate, suffix_start_nb,
+            fill_pos, n_fill, last_block);
+        return -1;
+      }
+      if (verified > 0) {
         if (scalpel_state.mode_verbose) {
           lock_fprintf(stdout,
               "%sPNG BBK RUNSCAN: n_fill=%u start_actual=%" PRId64 "%s\n",
@@ -1068,9 +1166,11 @@ static inline int png_bbk_contiguous_subrun_solve(CarveInfo *candidate,
       BBKFillInfo *finfo = png_bbk_build_fill_info(
           suffix_start_nb, fill_pos, width, idat_start, idat_end,
           &all_full);
+      if (!finfo) {
+        return -1;
+      }
       uint32_t unknown_target = 0;
-      bool geom_ok = finfo
-          && png_bbk_compute_unknown_target(candidate,
+      bool geom_ok = png_bbk_compute_unknown_target(candidate,
               idat_start, idat_end, finfo, width,
               bbk_stored_crc, &unknown_target);
       if (geom_ok && all_full) {
@@ -1078,9 +1178,9 @@ static inline int png_bbk_contiguous_subrun_solve(CarveInfo *candidate,
             suffix_start_nb, fill_pos, width, last_block,
             idat_start, bbk_crc_len, bbk_stored_crc,
             unknown_target, finfo);
-        if (rc > 0) {
+        if (rc != 0) {
           free(finfo);
-          return 1;
+          return rc;
         }
       }
       if (geom_ok && !all_full) {
@@ -1168,10 +1268,26 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
                                        bool retry_mode,
                                        uint32_t unknown_target,
                                        const BBKFillInfo *finfo) {
-  if (!candidate || !ht || !fill_pos || !finfo || n_fill == 0) {
+  if (!candidate || !candidate->b || !ht || !fill_pos || !finfo || n_fill == 0) {
     return 0;
   }
   if (n_fill > PNG_BBK_EXACT_MAX_FILL) {
+    return 0;
+  }
+
+  uint64_t data_length = blockvector_get_data_length(candidate->b);
+  const char *data = blockvector_get_data_pointer(candidate->b);
+  if (!data || scalpel_state.blocksize == 0 || idat_start > data_length
+      || bbk_crc_len > data_length - idat_start
+      || data_length - idat_start - bbk_crc_len < 4) {
+    png_bbk_resume_reset(local);
+    return 0;
+  }
+  uint64_t decoded_length = idat_start + bbk_crc_len + 4;
+  uint64_t decoded_blocks = decoded_length / scalpel_state.blocksize
+      + (decoded_length % scalpel_state.blocksize != 0);
+  if (decoded_blocks > blockvector_get_num_blocks(candidate->b)) {
+    png_bbk_resume_reset(local);
     return 0;
   }
 
@@ -1206,7 +1322,22 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
   if (!flat || !flat_ab) {
     free(flat);
     free(flat_ab);
-    return 0;
+    return -1;
+  }
+  // Bind every DFS cursor, not only its chosen path, to the rebuilt order.
+  XXH3_state_t universe;
+  XXH3_64bits_reset(&universe);
+  XXH3_64bits_update(&universe, &scalpel_state.blocksize,
+      sizeof(scalpel_state.blocksize));
+  XXH3_64bits_update(&universe, &unknown_target, sizeof(unknown_target));
+  // Rejection history also depends on the header and earlier IDATs decoded
+  // by confirmation, including their sources outside the current CRC pool.
+  XXH3_64bits_update(&universe, data, decoded_length);
+  for (uint64_t i = 0; i < decoded_blocks; i++) {
+    int64_t apparent = blockvector_get_apparent_blocknumber(candidate->b, i);
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    XXH3_64bits_update(&universe, &apparent, sizeof(apparent));
+    XXH3_64bits_update(&universe, &actual, sizeof(actual));
   }
   uint32_t flat_i = 0;
   for (uint32_t bk = 0; bk < PNG_CRC_HASH_BUCKETS; bk++) {
@@ -1223,9 +1354,13 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
       flat[flat_i] = e;
       flat_ab[flat_i] = ab;
       flat_i++;
+      XXH3_64bits_update(&universe, &e->actual_block, sizeof(e->actual_block));
+      XXH3_64bits_update(&universe, &e->crc, sizeof(e->crc));
+      XXH3_64bits_update(&universe, &ab, sizeof(ab));
     }
   }
   flat_count = flat_i;
+  uint64_t universe_hash = XXH3_64bits_digest(&universe);
   if (flat_count == 0) {
     free(flat);
     free(flat_ab);
@@ -1269,7 +1404,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
     free(flat); free(flat_ab);
     free(chosen_entries); free(chosen_blocks);
     free(chosen_flat);    free(next_flat);
-    return 0;
+    return -1;
   }
   for (uint32_t i = 0; i < n_fill; i++) {
     chosen_blocks[i] = -1;
@@ -1284,7 +1419,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
 
   bool resumed = png_bbk_resume_matches(local, retry_mode,
       suffix_start_nb, idat_start, bbk_crc_len,
-      bbk_stored_crc, fill_pos, n_fill);
+      bbk_stored_crc, fill_pos, n_fill, universe_hash);
   if (resumed) {
     resumed = png_bbk_resume_load(local, &depth, &at_leaf,
         &leaf_need_crc, &leaf_last_actual, &iter_count,
@@ -1379,7 +1514,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
           png_bbk_resume_save(local, retry_mode, suffix_start_nb,
               idat_start, bbk_crc_len, bbk_stored_crc, fill_pos, n_fill,
               depth, true, leaf_need_crc, leaf_last_actual, iter_count,
-              next_flat, chosen_flat, chosen_blocks);
+              next_flat, chosen_flat, chosen_blocks, universe_hash);
           free(flat); free(flat_ab);
           free(chosen_entries); free(chosen_blocks);
           free(chosen_flat);    free(next_flat);
@@ -1395,7 +1530,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
             png_bbk_resume_save(local, retry_mode, suffix_start_nb,
                 idat_start, bbk_crc_len, bbk_stored_crc, fill_pos, n_fill,
                 depth, true, leaf_need_crc, leaf_last_actual, 0,
-                next_flat, chosen_flat, chosen_blocks);
+                next_flat, chosen_flat, chosen_blocks, universe_hash);
             free(flat); free(flat_ab);
             free(chosen_entries); free(chosen_blocks);
             free(chosen_flat);    free(next_flat);
@@ -1414,8 +1549,22 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
             suffix_start_nb + fill_pos[n_fill - 1], leaf_ab);
         inflate_blockvector_single_block(candidate->b,
             suffix_start_nb + fill_pos[n_fill - 1]);
-        if (png_bbk_verify_crc(candidate, idat_start,
-                bbk_crc_len, bbk_stored_crc)) {
+        int verified = png_bbk_verify_chunk(candidate, idat_start,
+            bbk_crc_len, bbk_stored_crc);
+        if (verified < 0) {
+          // Keep the last completed leaf, not this interrupted confirmation.
+          png_bbk_resume_save(local, retry_mode, suffix_start_nb,
+              idat_start, bbk_crc_len, bbk_stored_crc, fill_pos, n_fill,
+              depth, true, leaf_need_crc, leaf_last_actual, iter_count,
+              next_flat, chosen_flat, chosen_blocks, universe_hash);
+          png_bbk_restore_fill_positions(candidate, suffix_start_nb,
+              fill_pos, n_fill, last_block);
+          free(flat); free(flat_ab);
+          free(chosen_entries); free(chosen_blocks);
+          free(chosen_flat); free(next_flat);
+          return -1;
+        }
+        if (verified > 0) {
           free(flat); free(flat_ab);
           free(chosen_entries); free(chosen_blocks);
           free(chosen_flat);    free(next_flat);
@@ -1452,7 +1601,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
         png_bbk_resume_save(local, retry_mode, suffix_start_nb,
             idat_start, bbk_crc_len, bbk_stored_crc, fill_pos, n_fill,
             depth, false, 0, -1, iter_count, next_flat, chosen_flat,
-            chosen_blocks);
+            chosen_blocks, universe_hash);
         free(flat); free(flat_ab);
         free(chosen_entries); free(chosen_blocks);
         free(chosen_flat);    free(next_flat);
@@ -1479,7 +1628,7 @@ static inline int png_bbk_exact_solve(CarveInfo *candidate,
           png_bbk_resume_save(local, retry_mode, suffix_start_nb,
               idat_start, bbk_crc_len, bbk_stored_crc, fill_pos, n_fill,
               depth, false, 0, -1, 0, next_flat, chosen_flat,
-              chosen_blocks);
+              chosen_blocks, universe_hash);
           free(flat); free(flat_ab);
           free(chosen_entries); free(chosen_blocks);
           free(chosen_flat);    free(next_flat);
@@ -1655,8 +1804,16 @@ static inline int png_bbk_single_swap_solve(CarveInfo *candidate,
           suffix_start_nb + fpos, trial_ab);
       inflate_blockvector_single_block(candidate->b,
           suffix_start_nb + fpos);
-      if (png_bbk_verify_crc(candidate, idat_start,
-              bbk_crc_len, bbk_stored_crc)) {
+      int verified = png_bbk_verify_chunk(candidate, idat_start,
+          bbk_crc_len, bbk_stored_crc);
+      if (verified < 0) {
+        blockvector_set_apparent_blocknumber(candidate->b,
+            suffix_start_nb + fpos, orig_ab);
+        inflate_blockvector_single_block(candidate->b,
+            suffix_start_nb + fpos);
+        return -1;
+      }
+      if (verified > 0) {
         return 1;
       }
       blockvector_set_apparent_blocknumber(candidate->b,
@@ -1686,14 +1843,14 @@ static inline int png_bbk_run_solve(CarveInfo *candidate,
     return 0;
   }
   if (n_fill == 0) {
-    return png_bbk_verify_crc(candidate, idat_start,
-        bbk_crc_len, bbk_stored_crc) ? 1 : 0;
+    return png_bbk_verify_chunk(candidate, idat_start,
+        bbk_crc_len, bbk_stored_crc);
   }
 
   uint32_t *active_fill_pos = (uint32_t *)malloc(
       (size_t)n_fill * sizeof(uint32_t));
   if (!active_fill_pos) {
-    return 0;
+    return -1;
   }
   uint32_t active_n_fill = 0;
   uint64_t bs = (uint64_t)scalpel_state.blocksize;
@@ -1706,17 +1863,20 @@ static inline int png_bbk_run_solve(CarveInfo *candidate,
   }
   if (active_n_fill == 0) {
     free(active_fill_pos);
-    return png_bbk_verify_crc(candidate, idat_start,
-        bbk_crc_len, bbk_stored_crc) ? 1 : 0;
+    return png_bbk_verify_chunk(candidate, idat_start,
+        bbk_crc_len, bbk_stored_crc);
   }
 
   bool all_full = false;
   BBKFillInfo *finfo = png_bbk_build_fill_info(
       suffix_start_nb, active_fill_pos, active_n_fill,
       idat_start, idat_end, &all_full);
+  if (!finfo) {
+    free(active_fill_pos);
+    return -1;
+  }
   uint32_t unknown_target = 0;
-  bool bbk_geom_ok = finfo
-      && png_bbk_compute_unknown_target(candidate,
+  bool bbk_geom_ok = png_bbk_compute_unknown_target(candidate,
           idat_start, idat_end, finfo, active_n_fill,
           bbk_stored_crc, &unknown_target);
   bool solved = false;
@@ -1725,6 +1885,11 @@ static inline int png_bbk_run_solve(CarveInfo *candidate,
     int run_rc = png_bbk_contiguous_run_solve(candidate, bbk_ht,
         suffix_start_nb, active_fill_pos, active_n_fill, last_block,
         idat_start, bbk_crc_len, bbk_stored_crc, unknown_target, finfo);
+    if (run_rc < 0) {
+      free(finfo);
+      free(active_fill_pos);
+      return -1;
+    }
     if (run_rc > 0) {
       solved = true;
     }
@@ -1765,27 +1930,50 @@ static inline int png_bbk_run_solve(CarveInfo *candidate,
 // png_build_crc_table and png_ensure_crc_table are defined after
 // png_get_block_crc (which they depend on).
 
+static inline size_t png_sizeof_block_state(const void *state) {
+  const PNGBlockState *s = (const PNGBlockState *)state;
+  return s ? sizeof(*s) + s->num_idat_markers * sizeof(s->idat_offsets[0]) : 0;
+}
+
 static inline bool png_serialize_block_state(void **state, FILE *fp,
     StateSerialization mode) {
-  size_t (*fb)(void *, size_t, size_t, FILE *) =
-      mode == SERIALIZE
-      ? (size_t (*)(void *, size_t, size_t, FILE *))fwrite
-      : (size_t (*)(void *, size_t, size_t, FILE *))fread;
-  if (mode == DESERIALIZE) {
-    *state = malloc(sizeof(PNGBlockState));
-    check_memory_allocation(*state, __LINE__, __FILE__, "state");
+  PNGBlockStateDisk disk = {0};
+  if (mode == SERIALIZE) {
+    const PNGBlockState *s = (const PNGBlockState *)*state;
+    if (!s || s->num_idat_markers > PNG_BLOCK_MAX_MARKERS) {
+      return false;
+    }
+    disk.num_idat_markers = s->num_idat_markers;
+    disk.has_iend = s->has_iend;
+    disk.iend_offset = s->iend_offset;
+    disk.block_crc = s->block_crc;
+    memcpy(disk.idat_offsets, s->idat_offsets,
+           s->num_idat_markers * sizeof(s->idat_offsets[0]));
+    return fwrite(&disk, sizeof(disk), 1, fp) == 1;
   }
-  if (fb(*state, sizeof(PNGBlockState), 1, fp) != 1) {
-    perror("png block state");
-    handle_error(SCALPEL_ERROR_CHECKPOINT, NULL, __LINE__, __FILE__);
+  if (mode != DESERIALIZE || fread(&disk, sizeof(disk), 1, fp) != 1
+      || disk.num_idat_markers > PNG_BLOCK_MAX_MARKERS) {
+    return false;
   }
+  PNGBlockState *s = malloc(sizeof(*s)
+      + disk.num_idat_markers * sizeof(s->idat_offsets[0]));
+  check_memory_allocation(s, __LINE__, __FILE__, "PNG block state");
+  memset(s, 0, sizeof(*s));
+  s->num_idat_markers = disk.num_idat_markers;
+  s->has_iend = disk.has_iend;
+  s->iend_offset = disk.iend_offset;
+  s->block_crc = disk.block_crc;
+  memcpy(s->idat_offsets, disk.idat_offsets,
+         s->num_idat_markers * sizeof(s->idat_offsets[0]));
+  *state = s;
   return true;
 }
 
 static inline void *png_clone_block_state(const void *srcstate) {
-  PNGBlockState *d = (PNGBlockState *)malloc(sizeof(PNGBlockState));
+  size_t size = png_sizeof_block_state(srcstate);
+  PNGBlockState *d = (PNGBlockState *)malloc(size);
   check_memory_allocation(d, __LINE__, __FILE__, "d");
-  memcpy(d, srcstate, sizeof(PNGBlockState));
+  memcpy(d, srcstate, size);
   return d;
 }
 
@@ -1810,11 +1998,6 @@ static inline void png_print_block_state(const void *state) {
   }
 }
 
-static inline size_t png_sizeof_block_state(const void *state) {
-  (void)state;
-  return sizeof(PNGBlockState);
-}
-
 static inline uint32_t png_block_validate(char *data,
 					  uint64_t length,
 					  BlockValidationDecision *decision,
@@ -1836,8 +2019,9 @@ static inline uint32_t png_block_validate(char *data,
   // Scan for PNG chunk type markers within this block.
   // Chunk boundaries have the pattern: [4-byte length][4-byte type]
   // We look for "IDAT" and "IEND" type strings.
-  PNGBlockState bs;
-  memset(&bs, 0, sizeof(bs));
+  _Alignas(PNGBlockState) unsigned char storage[sizeof(PNGBlockState)
+      + PNG_BLOCK_MAX_MARKERS * sizeof(uint32_t)] = {0};
+  PNGBlockState *bs = (PNGBlockState *)storage;
 
   const uint8_t *udata = (const uint8_t *)data;
   if (length >= 8) {
@@ -1847,26 +2031,26 @@ static inline uint32_t png_block_validate(char *data,
         // Verify this looks like a real chunk: the 4 bytes before
         // should be a plausible length (preceded by type field).
         // At minimum, offset must be >= 4 (room for length field).
-        if (i >= 4 && bs.num_idat_markers < PNG_BLOCK_MAX_MARKERS) {
-          bs.idat_offsets[bs.num_idat_markers] = (uint32_t)i;
-          bs.num_idat_markers++;
+        if (i >= 4 && bs->num_idat_markers < PNG_BLOCK_MAX_MARKERS) {
+          bs->idat_offsets[bs->num_idat_markers] = (uint32_t)i;
+          bs->num_idat_markers++;
         }
       }
       if (udata[i] == 'I' && udata[i + 1] == 'E'
           && udata[i + 2] == 'N' && udata[i + 3] == 'D') {
         if (i >= 4) {
-          bs.has_iend = true;
-          bs.iend_offset = (uint32_t)i;
+          bs->has_iend = true;
+          bs->iend_offset = (uint32_t)i;
         }
       }
     }
   }
 
   // Pre-compute CRC32 of raw block data for crc32_combine in reassembly.
-  bs.block_crc = crc32(crc32(0, NULL, 0), (const uint8_t *)data, length);
+  bs->block_crc = crc32(crc32(0, NULL, 0), (const uint8_t *)data, length);
 
   if (blockhashkey) {
-    block_put_state(blockhashkey, &bs);
+    block_put_state(blockhashkey, bs);
   }
 
   return needleidx;
@@ -2278,7 +2462,8 @@ typedef struct PNGCarveState {
     int64_t  solver_right_idx2;     /* er2 flat index to resume at */
     uint64_t solver_suffix_nb;      /* suffix_start_nb these fields apply to */
     uint8_t  solver_phase;          /* 0 none, 1 M3-B, 2 M3-C, 3 M4,
-                                     * 4 M3 split-run, 5 suffix-run */
+                                     * 4 M3 split-run, 5 suffix-run,
+                                     * 6 large-fill two-anchor split */
     uint8_t  solver_pair_idx;       /* M3 split-run pair index */
     uint16_t solver_phase_pad;
     uint64_t solver_m4_universe_hash; /* active M=3/M=4 search fingerprint */
@@ -2471,16 +2656,26 @@ static inline bool png_bbk_resume_matches(PNGCarveState *local,
                                            uint64_t bbk_crc_len,
                                            uint32_t bbk_stored_crc,
                                            const uint32_t *fill_pos,
-                                           uint32_t n_fill) {
-  if (!local || !local->bbk_resume_active) {
+                                           uint32_t n_fill,
+                                           uint64_t universe_hash) {
+  if (!local || !local->bbk_resume_active
+      || n_fill == 0 || n_fill > PNG_BBK_EXACT_MAX_FILL) {
     return false;
   }
+  // The leaf has no chosen path entry. Its two unused terminal slots hold
+  // a tagged binding without changing the checkpoint layout. Older records
+  // have chosen_flat[leaf] == -1 and must restart rather than trust indices.
+  uint64_t saved_hash;
+  memcpy(&saved_hash, &local->bbk_resume_chosen_actual[n_fill - 1],
+      sizeof(saved_hash));
   if (local->bbk_resume_retry != retry_mode
       || local->bbk_resume_suffix_nb != suffix_start_nb
       || local->bbk_resume_idat_start != idat_start
       || local->bbk_resume_crc_len != bbk_crc_len
       || local->bbk_resume_stored_crc != bbk_stored_crc
-      || local->bbk_resume_n_fill != n_fill) {
+      || local->bbk_resume_n_fill != n_fill
+      || local->bbk_resume_chosen_flat[n_fill - 1] != PNG_BBK_RESUME_BINDING_TAG
+      || saved_hash != universe_hash) {
     return false;
   }
   return memcmp(local->bbk_resume_fill_pos, fill_pos,
@@ -2556,7 +2751,8 @@ static inline void png_bbk_resume_save(PNGCarveState *local,
                                         uint64_t iter_count,
                                         const int64_t *next_flat,
                                         const int64_t *chosen_flat,
-                                        const int64_t *chosen_blocks) {
+                                        const int64_t *chosen_blocks,
+                                        uint64_t universe_hash) {
   if (!local) {
     return;
   }
@@ -2582,6 +2778,11 @@ static inline void png_bbk_resume_save(PNGCarveState *local,
    * indices.  Any mismatch forces a safe resume-fail (full restart). */
   memcpy(local->bbk_resume_chosen_actual, chosen_blocks,
       nf * sizeof(int64_t));
+  if (nf > 0) {
+    local->bbk_resume_chosen_flat[nf - 1] = PNG_BBK_RESUME_BINDING_TAG;
+    memcpy(&local->bbk_resume_chosen_actual[nf - 1], &universe_hash,
+        sizeof(universe_hash));
+  }
 }
 
 static inline void png_gap_resume_reset(PNGCarveState *local) {
@@ -2772,6 +2973,7 @@ typedef struct PNGMemIO {
   // zlib stuff was previously global (USE_ZLIB is always 1)
   int first_idat;             /* flag:  is this the first IDAT chunk? */
   int zlib_error;             /* reset in IHDR section; used for IDAT */
+  bool resource_refused;      /* allocation failure is not a rejected layout */
   int check_zlib;             /* validate zlib stream (just IDATs for now) */
   unsigned zlib_windowbits;
   uch outbuf[BS + OUTBUF_PAD];
@@ -3111,6 +3313,7 @@ static inline void init_PNGMemIO(PNGMemIO *m, char *data, uint64_t length,
   /* zlib stuff (USE_ZLIB is always 1) */
   m->first_idat = 1;
   m->zlib_error = 0;
+  m->resource_refused = false;
   m->check_zlib = 1;
   m->zlib_windowbits = 15;
   m->zlib_started=false;
@@ -4373,15 +4576,18 @@ int pngcheck(PNGMemIO *mem) {
              taken, verbatim, from the RFC. */
           unsigned int CINFO = (zhead & 0xf000) >> 12;
 
-          if (mem->check_windowbits)   /* check for libpng 1.2.6 windowBits bug */
+          unsigned int CM = (zhead & 0xf00) >> 8;
+          if (CINFO > 7 || CM != 8 || (zhead & 0xffff) % 31
+              || (zhead & 0x20)) {
+            // Malformed input is not an allocator refusal. In particular,
+            // never turn an invalid CINFO into an inflateInit2 option.
+            mem->zlib_error = 1;
+            set_err(kMajorError, mem);
+            return mem->global_error;
+          }
+          if (mem->check_windowbits) {
             mem->zlib_windowbits = CINFO + 8;
-	  unsigned int CM = (zhead & 0xf00) >> 8;
-
-	  if ((zhead & 0xffff) % 31) {
-	    set_err(kMajorError, mem);
-	  } else if (CM != 8) {
-	    set_err(kMajorError, mem);
-	  }
+          }
 	}
       }
 
@@ -4458,6 +4664,7 @@ int pngcheck(PNGMemIO *mem) {
             zstrm.opaque = (voidpf)Z_NULL;
 
             if ((err = inflateInit2(&zstrm, mem->zlib_windowbits)) != Z_OK) {
+              mem->resource_refused |= (err == Z_MEM_ERROR);
               mem->zlib_error = 1;
               set_err_no_errpos(kCriticalError, mem);
               lock_fprintf(stderr, "COULD NOT INITIALIZE zlib STREAM: %d.\n", err);
@@ -4471,6 +4678,7 @@ int pngcheck(PNGMemIO *mem) {
 	  }
 	  else {
 	    if ((err = inflateReset(&zstrm)) != Z_OK) {
+              mem->resource_refused |= (err == Z_MEM_ERROR);
               mem->zlib_error = 1;
               set_err_no_errpos(kCriticalError, mem);
 	      lock_fprintf(stderr, "COULD NOT RESET zlib STREAM: %d.\n", err);
@@ -4548,6 +4756,7 @@ int pngcheck(PNGMemIO *mem) {
           /* know zstrm.avail_out > 0:  get some image/filter data */
           err = inflate(&zstrm, Z_SYNC_FLUSH);
           if (err != Z_OK && err != Z_STREAM_END) {
+            mem->resource_refused |= (err == Z_MEM_ERROR);
             mem->zlib_error = 1;		/* fatal error only for this PNG */
             break;			/* kill zlib loop */
           }
@@ -7595,8 +7804,9 @@ int check_ascii_float(PNGMemIO *mem, uch *buffer, int len, char *chunkid)
 // non-NULL, reads/writes state fields directly (no hash table clones).
 // When direct_state is NULL, accesses state via carvehashkey through
 // the carve state hash table (the FILEVALIDATOR path).
+// Returns false on decoder allocation failure, independently of validity.
 //
-static inline void png_validate_core(char *data,
+static inline bool png_validate_core(char *data,
 				     uint64_t length,
 				     bool *validates,
 				     uint64_t *validates_to,
@@ -8190,8 +8400,50 @@ static inline void png_validate_core(char *data,
 #if MAC_MEMORY_PROFILING > 0
   memory_footprint("png exit");
 #endif
+  return !mem.resource_refused;
 }
 
+
+// A CRC collision is not proof of a usable IDAT. Decode from the PNG header
+// through exactly this chunk, without inheriting or modifying search state.
+// Return -1 for interruption/allocation refusal so the caller retries the hit.
+static inline int png_bbk_verify_chunk(CarveInfo *candidate,
+    uint64_t idat_start, uint64_t crc_length, uint32_t stored_crc) {
+  if (!candidate || !candidate->b || idat_start < 4 || crc_length < 4) {
+    return 0;
+  }
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  const unsigned char *data = (const unsigned char *)
+      blockvector_get_data_pointer(candidate->b);
+  if (!data || idat_start > length || crc_length > length - idat_start
+      || length - idat_start - crc_length < 4
+      || memcmp(data + idat_start, "IDAT", 4) != 0
+      || LG(data + idat_start - 4) != crc_length - 4
+      || LG(data + idat_start + crc_length) != stored_crc
+      || !png_bbk_verify_crc(candidate, idat_start, crc_length, stored_crc)) {
+    return 0;
+  }
+  if (png_reassembly_yield_requested(candidate)) {
+    return -1;
+  }
+  PNGCarveState *fresh = (PNGCarveState *)calloc(1, sizeof(*fresh));
+  if (!fresh) {
+    return -1;
+  }
+  uint64_t target = idat_start + crc_length + 4;
+  uint64_t vt = 0;
+  bool complete = false, promising = false;
+  bool decoded = png_validate_core((char *)data, target, &complete, &vt, &promising,
+      candidate->needleidx, 0, NULL, fresh);
+  bool accepted = (complete || promising) && vt >= target - 1
+      && fresh->last_chunk_crc_pos >= target
+      && fresh->last_idat_crc_pos >= target;
+  png_free_carve_state((void **)&fresh);
+  if (!decoded || png_reassembly_yield_requested(candidate)) {
+    return -1;
+  }
+  return accepted ? 1 : 0;
+}
 
 // png_try_complete_contiguous — stateless complete-PNG probe.  This answers
 // only "is the current buffer already a complete PNG?" and never reads or
@@ -8457,6 +8709,93 @@ static inline bool png_parse_first_idat(CarveInfo *candidate,
     pos += 12 + (uint64_t)chunk_len;
   }
   return false;
+}
+
+static inline bool png_chunk_type_is_ascii(const uint8_t *type);
+static inline long png_reassembly_chunk_size(const uint8_t *data,
+    uint64_t length, uint64_t chunk_start, const PNGCarveState *local,
+    bool *have_header);
+
+// A previous parsed length is only a bootstrap hint. CRC frontiers may skip
+// chunks, and even adjacent IDAT chunks need not have equal body lengths.
+static inline long png_reassembly_chunk_size(const uint8_t *data,
+    uint64_t length, uint64_t chunk_start, const PNGCarveState *local,
+    bool *have_header) {
+  *have_header = false;
+  if (!data || chunk_start > length) {
+    return 0;
+  }
+  if (length - chunk_start >= 8) {
+    const uint8_t *p = data + chunk_start;
+    uint32_t size = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+        | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    if (png_chunk_type_is_ascii(p + 4) && memcmp(p + 4, "IEND", 4) != 0
+        && size > 0 && size <= PNG_MAX_IDAT_BODY_LEN) {
+      *have_header = true;
+      return (long)size;
+    }
+    return 0;
+  }
+  if (!local || local->idat_data_sz <= 0
+      || (uint64_t)local->idat_data_sz > PNG_MAX_IDAT_BODY_LEN
+      || chunk_start > UINT64_MAX - 8) {
+    return 0;
+  }
+  if (local->idat_data_start == chunk_start + 8) {
+    return local->idat_data_sz;
+  }
+  uint64_t start = local->idat_data_start;
+  uint64_t size = (uint64_t)local->idat_data_sz;
+  if (local->last_idat_crc_pos != chunk_start || start < 8
+      || start > chunk_start || chunk_start - start < 4
+      || chunk_start - start - 4 != size) {
+    return 0;
+  }
+  const uint8_t *p = data + start - 8;
+  uint32_t parsed = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+      | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+  if (parsed != size || memcmp(p + 4, "IDAT", 4) != 0) {
+    return 0;
+  }
+  return local->idat_data_sz;
+}
+
+static inline bool png_reassembly_refresh_geometry(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t chunk_start, long *size, bool *have_header,
+    bool cached_target);
+
+// A short contiguous probe can expose a split header. Recompute every derived
+// solver bound before searching, without retaining the unverified probe bytes.
+static inline bool png_reassembly_refresh_geometry(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t chunk_start, long *size, bool *have_header,
+    bool cached_target) {
+  if (cached_target) {
+    // A failed local trial may parse an unrelated header. Keep the existing
+    // same-boundary target for displaced search, without certifying bytes.
+    local->idat_data_start = chunk_start + 8;
+    local->idat_data_sz = *size;
+    local->idat_stored_crc = 0;
+    return false;
+  }
+  if (*have_header) {
+    return false;
+  }
+  bool found = false;
+  long next_size = png_reassembly_chunk_size(
+      (const uint8_t *)blockvector_get_data_pointer(candidate->b),
+      blockvector_get_data_length(candidate->b), chunk_start, local, &found);
+  if (!found) {
+    return false;
+  }
+  if (*size != next_size) {
+    png_reassembly_search_resume_reset(local);
+  }
+  local->idat_data_start = chunk_start + 8;
+  local->idat_data_sz = next_size;
+  local->idat_stored_crc = 0;
+  *size = next_size;
+  *have_header = true;
+  return true;
 }
 
 // ============================================================================
@@ -8823,6 +9162,14 @@ static inline uint32_t png_crc_apply_inverse(const uint32_t inv[32],
 
 static inline PNGGapWindowTable *png_gap_window_table_get(
     PNGCrcHashTable *ht, uint32_t M) {
+  return png_gap_window_table_get_checked(ht, M, NULL);
+}
+
+static inline PNGGapWindowTable *png_gap_window_table_get_checked(
+    PNGCrcHashTable *ht, uint32_t M, bool *retry_needed) {
+  if (retry_needed) {
+    *retry_needed = false;
+  }
   if (!ht || M == 0 || M > PNG_GAP_INDEX_MAX_M
       || !ht->actual_crc || !ht->actual_valid
       || ht->actual_count <= 0
@@ -8830,49 +9177,73 @@ static inline PNGGapWindowTable *png_gap_window_table_get(
     return NULL;
   }
 
-  PNGGapWindowTable *cached = ht->gap_windows[M];
+  if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+    if (retry_needed) {
+      *retry_needed = true;
+    }
+    return NULL;
+  }
+  PNGGapWindowTable *cached = atomic_load_explicit(&ht->gap_windows[M],
+      memory_order_acquire);
   if (cached) {
-    return cached;
+    return cached->count ? cached : NULL;
   }
 
-  pthread_mutex_lock(&png_gap_window_lock);
-  cached = ht->gap_windows[M];
+  if (!png_index_lock(&png_gap_window_lock)) {
+    if (retry_needed) {
+      *retry_needed = true;
+    }
+    return NULL;
+  }
+  cached = atomic_load_explicit(&ht->gap_windows[M], memory_order_acquire);
   if (cached) {
     pthread_mutex_unlock(&png_gap_window_lock);
-    return cached;
+    return cached->count ? cached : NULL;
   }
 
   int64_t max_windows64 = ht->actual_count - (int64_t)M + 1;
-  if (max_windows64 <= 0 || max_windows64 > UINT32_MAX) {
-    pthread_mutex_unlock(&png_gap_window_lock);
-    return NULL;
-  }
-
-  PNGGapWindowTable *gt = (PNGGapWindowTable *)calloc(1, sizeof(*gt));
-  if (!gt) {
-    pthread_mutex_unlock(&png_gap_window_lock);
-    return NULL;
-  }
-  gt->buckets = (PNGGapWindowEntry **)calloc(PNG_GAP_WINDOW_BUCKETS,
-      sizeof(PNGGapWindowEntry *));
-  gt->pool = (PNGGapWindowEntry *)malloc(
-      (size_t)max_windows64 * sizeof(PNGGapWindowEntry));
-  gt->M = M;
-  if (!gt->buckets || !gt->pool) {
-    png_gap_window_table_free(gt);
+  if (max_windows64 <= 0 || max_windows64 > UINT32_MAX
+      || (uint64_t)max_windows64 > SIZE_MAX / sizeof(PNGGapWindowEntry)) {
     pthread_mutex_unlock(&png_gap_window_lock);
     return NULL;
   }
 
   uint32_t bs = scalpel_state.blocksize;
+  PNGGapWindowTable *gt = ht->pending_gap_windows[M];
+  if (!gt) {
+    gt = calloc(1, sizeof(*gt));
+    if (gt) {
+      gt->buckets = calloc(PNG_GAP_WINDOW_BUCKETS, sizeof(PNGGapWindowEntry *));
+      gt->pool = malloc((size_t)max_windows64 * sizeof(PNGGapWindowEntry));
+      gt->build_hash = XXH3_createState();
+    }
+    if (!gt || !gt->buckets || !gt->pool || !gt->build_hash) {
+      if (retry_needed) {
+        *retry_needed = true;
+      }
+      png_gap_window_table_free(gt);
+      pthread_mutex_unlock(&png_gap_window_lock);
+      return NULL;
+    }
+    gt->M = M;
+    // Bind saved cursors to the immutable index, retaining the digest across pauses.
+    XXH3_64bits_reset(gt->build_hash);
+    XXH3_64bits_update(gt->build_hash, &M, sizeof(M));
+    XXH3_64bits_update(gt->build_hash, &bs, sizeof(bs));
+    ht->pending_gap_windows[M] = gt;
+  }
+
   uint32_t block_forward[32];
   png_crc_forward_for_len((z_off_t)bs, block_forward);
-  // Bind saved cursors to the immutable index without hashing it per attempt.
-  XXH3_state_t hash;
-  XXH3_64bits_reset(&hash);
-  XXH3_64bits_update(&hash, &M, sizeof(M));
-  XXH3_64bits_update(&hash, &bs, sizeof(bs));
-  for (int64_t start = 0; start < max_windows64; start++) {
+  for (; gt->build_next_start < max_windows64; gt->build_next_start++) {
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+      if (retry_needed) {
+        *retry_needed = true;
+      }
+      pthread_mutex_unlock(&png_gap_window_lock);
+      return NULL;
+    }
+    int64_t start = gt->build_next_start;
     bool ok_window = true;
     uint32_t run_crc = crc32(0, NULL, 0);
     for (uint32_t f = 0; f < M; f++) {
@@ -8893,47 +9264,65 @@ static inline PNGGapWindowTable *png_gap_window_table_get(
     uint32_t idx = run_crc % PNG_GAP_WINDOW_BUCKETS;
     we->next = gt->buckets[idx];
     gt->buckets[idx] = we;
-    XXH3_64bits_update(&hash, &run_crc, sizeof(run_crc));
-    XXH3_64bits_update(&hash, &start, sizeof(start));
+    XXH3_64bits_update(gt->build_hash, &run_crc, sizeof(run_crc));
+    XXH3_64bits_update(gt->build_hash, &start, sizeof(start));
   }
 
-  if (gt->count == 0) {
-    png_gap_window_table_free(gt);
-    pthread_mutex_unlock(&png_gap_window_lock);
-    return NULL;
-  }
-
-  gt->universe_hash = XXH3_64bits_digest(&hash);
-  ht->gap_windows[M] = gt;
+  gt->universe_hash = XXH3_64bits_digest(gt->build_hash);
+  XXH3_freeState(gt->build_hash);
+  gt->build_hash = NULL;
+  ht->pending_gap_windows[M] = NULL;
+  atomic_store_explicit(&ht->gap_windows[M], gt, memory_order_release);
   pthread_mutex_unlock(&png_gap_window_lock);
-  return gt;
+  return gt->count ? gt : NULL;
 }
 
 // ---- CRC hash table construction (uses png_get_block_crc above) ----
 
 static inline PNGCrcHashTable *png_build_crc_table(uint32_t png_needleidx) {
-  PNGCrcHashTable *ht = (PNGCrcHashTable *)calloc(1, sizeof(PNGCrcHashTable));
-  if (!ht) return NULL;
-  png_crc_forward_for_len((z_off_t)scalpel_state.blocksize,
-                          ht->block_forward);
   int64_t total = (int64_t)CEILDIV(filemirror_filesize(
       scalpel_state.filemirror), (uint64_t)scalpel_state.blocksize);
-  if (total > 0) {
+  if (png_pending_crc_table
+      && (png_pending_crc_needleidx != png_needleidx
+          || png_pending_crc_table->actual_count != total)) {
+    png_crc_table_free(png_pending_crc_table);
+    png_pending_crc_table = NULL;
+  }
+  if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+    return NULL;
+  }
+  PNGCrcHashTable *ht = png_pending_crc_table;
+  if (!ht) {
+    ht = calloc(1, sizeof(*ht));
+    if (!ht) {
+      return NULL;
+    }
+    png_crc_forward_for_len((z_off_t)scalpel_state.blocksize,
+                            ht->block_forward);
     ht->actual_count = total;
     ht->apparent_count = (int64_t)filemirror_apparent_blocks(
         scalpel_state.filemirror);
-    ht->actual_crc = (uint32_t *)calloc((size_t)total,
-        sizeof(uint32_t));
-    ht->actual_valid = (unsigned char *)calloc((size_t)total,
-        sizeof(unsigned char));
+    if (total > 0) {
+      ht->actual_crc = calloc((size_t)total, sizeof(uint32_t));
+      ht->actual_valid = calloc((size_t)total, sizeof(unsigned char));
+      if (!ht->actual_crc || !ht->actual_valid) {
+        png_crc_table_free(ht);
+        return NULL;
+      }
+    }
+    png_pending_crc_table = ht;
+    png_pending_crc_needleidx = png_needleidx;
   }
-  int64_t skipped_covered = 0;
-  for (int64_t actual = 0; actual < total; actual++) {
+  for (; ht->build_next_actual < total; ht->build_next_actual++) {
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+      return NULL;
+    }
+    int64_t actual = ht->build_next_actual;
     // Skip blocks already covered by validated files.  Coverage is monotonic,
     // so omitting these entries is safe; entries that become covered later are
     // filtered at use time rather than forcing a full table rebuild.
     if (filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
-      skipped_covered++;
+      ht->build_skipped_covered++;
       continue;
     }
     // Get full PNGBlockState — contains CRC + structural markers.
@@ -8946,33 +9335,31 @@ static inline PNGCrcHashTable *png_build_crc_table(uint32_t png_needleidx) {
       continue;
     }
     uint32_t crc = bs->block_crc;
-    if (ht->actual_crc && ht->actual_valid) {
-      ht->actual_crc[actual] = crc;
-      ht->actual_valid[actual] = 1;
-    }
-    // Check if this actual block is already in the table
-    // (dedup: multiple apparent blocks can map to same actual)
-    bool dup = false;
-    PNGCrcEntry *e = png_crc_table_find(ht, crc);
-    while (e) {
-      if (e->actual_block == actual) { dup = true; break; }
-      e = png_crc_table_next(e, crc);
-    }
-    if (!dup) {
-      png_crc_table_insert(ht, crc, actual, bs);
-    }
+    // Each physical block is visited once. Equal CRCs at distinct physical
+    // locations are intentional entries, not duplicates to search/remove.
+    bool inserted = png_crc_table_insert(ht, crc, actual, bs);
     png_free_block_state((void **)&bs);
+    if (!inserted) {
+      return NULL;
+    }
+    ht->actual_crc[actual] = crc;
+    ht->actual_valid[actual] = 1;
   }
-  if (skipped_covered > 0) {
+  if (!png_crc_marker_index_build(ht)) {
+    return NULL;
+  }
+  if (ht->build_skipped_covered > 0) {
     lock_fprintf(stdout, "PNG CRC table: skipped %" PRId64 " covered blocks\n",
-                 skipped_covered);
+                 ht->build_skipped_covered);
   }
-  png_crc_marker_index_build(ht);
+  png_pending_crc_table = NULL;
   return ht;
 }
 
 static inline PNGCrcHashTable *png_ensure_crc_table(uint32_t png_needleidx) {
-  pthread_mutex_lock(&png_crc_table_lock);
+  if (!png_index_lock(&png_crc_table_lock)) {
+    return NULL;
+  }
   int64_t current_actual = scalpel_state.filemirror
       ? (int64_t)CEILDIV(filemirror_filesize(scalpel_state.filemirror),
                          (uint64_t)scalpel_state.blocksize) : 0;
@@ -8984,10 +9371,10 @@ static inline PNGCrcHashTable *png_ensure_crc_table(uint32_t png_needleidx) {
       png_crc_table_free(png_global_crc_table);
     }
     png_global_crc_table = png_build_crc_table(png_needleidx);
-    png_crc_table_needleidx = png_needleidx;
-    atomic_fetch_add_explicit(&png_crc_table_epoch, 1,
-                              memory_order_acq_rel);
     if (png_global_crc_table) {
+      png_crc_table_needleidx = png_needleidx;
+      atomic_fetch_add_explicit(&png_crc_table_epoch, 1,
+                                memory_order_acq_rel);
       lock_fprintf(stdout, "PNG CRC hash table built: %" PRId64 " entries\n",
                    png_global_crc_table->total_entries);
     }
@@ -9122,7 +9509,9 @@ static inline void png_solver_restore(PNGCarveState *local,
   local->idat_stored_crc      = snap->idat_stored_crc;
   local->idat_data_start      = snap->idat_data_start;
   local->idat_data_sz         = snap->idat_data_sz;
-  local->valid                = snap->valid;
+  // The snapshot has scalars, not the D4 parser/zlib checkpoint that the
+  // rejected validation may have replaced. Do not resume that mixed state.
+  local->valid                = false;
   local->have_iend            = snap->have_iend;
   local->post_crc_corr_sum    = snap->post_crc_corr_sum;
   local->post_crc_corr_count  = snap->post_crc_corr_count;
@@ -9365,6 +9754,817 @@ static inline void png_solver_resize_trial(CarveInfo *candidate,
 // 5. For each MitM match + suffix candidate: full CRC verify
 //
 // Returns true if solved (blocks placed in BV).
+// Confirm a complete IDAT using fresh parser state, then move that state into
+// the search without retaining a speculative trial's D4/zlib checkpoint.
+static inline int png_solver_confirm_fresh_chunk(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t target, uint64_t suffix_start_nb,
+    uint32_t fill_needed, int64_t actual_start) {
+  PNGCarveState *fresh = (PNGCarveState *)calloc(1, sizeof(*fresh));
+  if (!fresh) {
+    // Transient resource refusal must retry this run, not reject its bytes.
+    return -1;
+  }
+  bool complete = false, promising = false;
+  uint64_t vt = 0;
+  bool decoded = png_validate_core(blockvector_get_data_pointer(candidate->b),
+      blockvector_get_data_length(candidate->b), &complete, &vt, &promising,
+      candidate->needleidx, scalpel_state.blocksize, candidate->carvehashkey,
+      fresh);
+  if (!decoded || png_reassembly_yield_requested(candidate)) {
+    png_free_carve_state((void **)&fresh);
+    return -1;
+  }
+  if ((!complete && !promising) || vt < target - 1
+      || fresh->last_chunk_crc_pos < target
+      || fresh->last_idat_crc_pos < target) {
+    png_free_carve_state((void **)&fresh);
+    return 0;
+  }
+  for (uint32_t f = 0; f < fill_needed; f++) {
+    if ((f & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      png_free_carve_state((void **)&fresh);
+      return -1;
+    }
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b,
+        suffix_start_nb + f);
+    if (actual != actual_start + f
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      png_free_carve_state((void **)&fresh);
+      return 0;
+    }
+  }
+  if (png_reassembly_yield_requested(candidate)) {
+    png_free_carve_state((void **)&fresh);
+    return -1;
+  }
+
+  PNGReassemblyPrivateState search;
+  png_reassembly_private_save(&search, local);
+  PNGCarveState old = *local;
+  *local = *fresh;
+  *fresh = old;
+  // The search cache still belongs to local; only discard old parser state.
+  fresh->solver_ctx = NULL;
+  png_reassembly_private_restore(local, &search);
+  png_free_carve_state((void **)&fresh);
+  if (complete) {
+    candidate->flavor = VALIDATED;
+    blockvector_set_data_length(candidate->b, vt + 1);
+    resize_blockvector(candidate->b, CEILDIV(vt + 1, scalpel_state.blocksize));
+  }
+  return 1;
+}
+
+// A CRC-bearing block need not contain the following chunk's type. For this
+// geometry, search one physical continuation run, not a Cartesian product of
+// all CRC blocks and all middle runs. This intentionally does not solve internal
+// multi-run IDATs. The existing serialized GAP cursor records the next run.
+static inline int png_solver_split_marker_run(CarveInfo *candidate,
+    PNGCarveState *local, PNGCrcHashTable *ht, uint64_t suffix_start_nb,
+    uint32_t fill_needed, uint64_t crc_pos, long idat_sz) {
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  const unsigned char *data = (const unsigned char *)
+      blockvector_get_data_pointer(candidate->b);
+  if (!ht->actual_crc || !ht->actual_valid || ht->actual_count <= 0
+      || (uint64_t)ht->actual_count > SIZE_MAX || crc_pos > length
+      || length - crc_pos < 8 || idat_sz <= 0
+      || (uint64_t)idat_sz > PNG_MAX_IDAT_BODY_LEN
+      || memcmp(data + crc_pos + 4, "IDAT", 4) != 0
+      || LG(data + crc_pos) != (uint64_t)idat_sz
+      || suffix_start_nb > UINT64_MAX / bs
+      || crc_pos > UINT64_MAX - 12 - (uint64_t)idat_sz) {
+    return 0;
+  }
+  uint64_t target = crc_pos + 12 + (uint64_t)idat_sz;
+  uint64_t type_start = crc_pos + 4;
+  uint64_t crc_field = target - 4;
+  uint64_t prefix_end = suffix_start_nb * bs;
+  // Rollback below only removes newly appended slots. Decline other entry
+  // shapes without touching partial bytes or a caller-owned trial mapping.
+  if (prefix_end != length
+      || blockvector_get_num_blocks(candidate->b) != suffix_start_nb
+      || prefix_end < type_start
+      || crc_field < prefix_end || fill_needed == 0
+      || fill_needed > (uint64_t)ht->actual_count
+      || CEILDIV(target, bs) != suffix_start_nb + fill_needed
+      || crc_field / bs != (target - 1) / bs) {
+    return 0;
+  }
+  unsigned char *owned = (unsigned char *)calloc(
+      (size_t)ht->actual_count, sizeof(*owned));
+  if (!owned) {
+    // As with parser allocation, preserve the saved cursor and yield/retry.
+    return -1;
+  }
+  XXH3_state_t hash;
+  XXH3_64bits_reset(&hash);
+  const uint64_t domain = UINT64_C(0x504e4753504c4954);
+  XXH3_64bits_update(&hash, &domain, sizeof(domain));
+  XXH3_64bits_update(&hash, &target, sizeof(target));
+  XXH3_64bits_update(&hash, &bs, sizeof(bs));
+  XXH3_64bits_update(&hash, data, (size_t)prefix_end);
+  for (uint64_t i = 0; i < suffix_start_nb; i++) {
+    if ((i & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      free(owned);
+      return -1;
+    }
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b, i);
+    if (actual < 0 || actual >= ht->actual_count || owned[actual]) {
+      free(owned);
+      return 0;
+    }
+    owned[actual] = 1;
+    XXH3_64bits_update(&hash, &actual, sizeof(actual));
+  }
+  for (int64_t actual = 0; actual < ht->actual_count; actual++) {
+    if ((actual & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      free(owned);
+      return -1;
+    }
+    int64_t apparent = filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, actual);
+    bool covered = filemirror_actual_block_covered(
+        scalpel_state.filemirror, actual);
+    XXH3_64bits_update(&hash, &apparent, sizeof(apparent));
+    XXH3_64bits_update(&hash, &covered, sizeof(covered));
+  }
+  uint64_t universe = XXH3_64bits_digest(&hash);
+  int64_t limit = ht->actual_count - (int64_t)fill_needed;
+  bool resume = local->gap_fast_resume_valid
+      && local->gap_fast_suffix_nb == suffix_start_nb
+      && local->gap_fast_crc_pos == crc_pos
+      && local->gap_fast_M == fill_needed
+      && !local->gap_match.indexed
+      && local->gap_match.universe_hash == universe
+      && local->gap_fast_si == -2
+      && local->gap_fast_start >= 0 && local->gap_fast_start <= limit + 1;
+  if (!resume) {
+    png_gap_resume_reset(local);
+    local->gap_fast_suffix_nb = suffix_start_nb;
+    local->gap_fast_crc_pos = crc_pos;
+    local->gap_fast_M = fill_needed;
+    local->gap_match.universe_hash = universe;
+    local->gap_fast_si = -2;
+    local->gap_fast_resume_valid = true;
+  }
+  uint32_t prefix_crc = crc32(0, data + type_start,
+      (uInt)(prefix_end - type_start));
+  for (int64_t start = local->gap_fast_start; start <= limit; start++) {
+    local->gap_fast_start = start;
+    uint32_t crc = prefix_crc;
+    uint32_t stored = 0;
+    bool eligible = true;
+    for (uint32_t f = 0; f < fill_needed; f++) {
+      if ((f & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+        free(owned);
+        resize_blockvector(candidate->b, suffix_start_nb);
+        blockvector_set_data_length(candidate->b, length);
+        return -1;
+      }
+      int64_t actual = start + f;
+      int64_t apparent = filemirror_apparent_blocknumber(
+          scalpel_state.filemirror, actual);
+      if (owned[actual] || !ht->actual_valid[actual] || apparent < 0
+          || filemirror_actual_blocknumber(scalpel_state.filemirror,
+              apparent) != actual
+          || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+        eligible = false;
+        break;
+      }
+      uint64_t logical = (suffix_start_nb + f) * bs;
+      if (crc_field >= logical + bs) {
+        crc = png_crc_apply_forward(ht->block_forward, crc)
+            ^ ht->actual_crc[actual];
+      } else {
+        uint64_t available = 0;
+        const unsigned char *bytes = (const unsigned char *)
+            filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+                actual, &available);
+        uint64_t tail = crc_field - logical;
+        if (!bytes || tail + 4 > available) {
+          eligible = false;
+          break;
+        }
+        crc = crc32(crc, bytes, (uInt)tail);
+        stored = LG(bytes + tail);
+      }
+    }
+    if (eligible && crc == stored) {
+      png_solver_resize_trial(candidate, suffix_start_nb + fill_needed);
+      for (uint32_t f = 0; f < fill_needed; f++) {
+        int64_t actual = start + f;
+        int64_t apparent = filemirror_apparent_blocknumber(
+            scalpel_state.filemirror, actual);
+        if (apparent < 0 || filemirror_actual_block_covered(
+                scalpel_state.filemirror, actual)) {
+          eligible = false;
+          break;
+        }
+        blockvector_set_apparent_blocknumber(candidate->b,
+            suffix_start_nb + f, apparent);
+        inflate_blockvector_single_block(candidate->b, suffix_start_nb + f);
+      }
+      int confirmed = eligible
+          ? png_solver_confirm_fresh_chunk(candidate, local, target,
+              suffix_start_nb, fill_needed, start) : 0;
+      if (confirmed > 0) {
+        png_gap_resume_reset(local);
+        free(owned);
+        return 2;
+      }
+      resize_blockvector(candidate->b, suffix_start_nb);
+      blockvector_set_data_length(candidate->b, length);
+      if (confirmed < 0) {
+        free(owned);
+        return -1;
+      }
+    }
+    local->gap_fast_start = start + 1;
+  }
+  free(owned);
+  return 0;
+}
+
+static inline int png_solver_two_anchor_confirm(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t target, uint64_t suffix_start_nb,
+    uint32_t fill_needed, const int64_t *actuals);
+static inline int png_solver_two_anchor_run(CarveInfo *candidate,
+    PNGCarveState *local, PNGCrcHashTable *ht, uint64_t suffix_start_nb,
+    uint32_t fill_needed, uint64_t crc_pos, long idat_sz);
+
+// Confirm only through the target IDAT using the ordinary decoder. Inspect
+// its live error state: the public partial extent can be floored or CRC-based
+// even after an earlier inflate failure. No complete-file claim is made here.
+static inline int png_solver_two_anchor_confirm(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t target, uint64_t suffix_start_nb,
+    uint32_t fill_needed, const int64_t *actuals) {
+  PNGCarveState *fresh = (PNGCarveState *)calloc(1, sizeof(*fresh));
+  if (!fresh) {
+    // This private search allocation is retryable, not evidence against data.
+    return -1;
+  }
+  PNGMemIO mem;
+  init_PNGMemIO(&mem, blockvector_get_data_pointer(candidate->b), target, false);
+  mem.blocksize = scalpel_state.blocksize;
+  mem.carvehashkey = candidate->carvehashkey;
+  mem.direct_state = fresh;
+  int error = pngcheck(&mem);
+  // At an exact IDAT boundary pngcheck reports missing IEND, not an input
+  // refill EOF. Permit only that terminal error after a clean saved chunk.
+  bool boundary_eof = error == kMinorError && mem.errpos >= 0
+      && (uint64_t)mem.errpos == target && mem.curpos == target
+      && !mem.have_iend && fresh->global_error <= kWarning;
+  bool accepted = (error <= kWarning || boundary_eof)
+      && (mem.errpos < 0 || boundary_eof)
+      && mem.zlib_started && mem.zlib_error <= 0
+      && mem.last_chunk_crc_pos == target && mem.last_idat_crc_pos == target
+      && !mem.mid_idat && fresh->valid
+      && fresh->last_chunk_crc_pos == target;
+  if (zstrm_initialized) {
+    inflateEnd(&zstrm);
+    zstrm_initialized = false;
+  }
+  if (mem.crc_ckpts) {
+    png_ckpt_free(&mem);
+  }
+  free(mem.prev_row_pixels);
+  free(mem.cur_row_pixels);
+  free(mem.zstrm_leftover);
+  int result = mem.resource_refused ? -1 : (accepted ? 1 : 0);
+  for (uint32_t f = 0; result > 0 && f < fill_needed; f++) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      break;
+    }
+    int64_t actual = blockvector_get_actual_blocknumber(candidate->b,
+        suffix_start_nb + f);
+    int64_t apparent = blockvector_get_apparent_blocknumber(candidate->b,
+        suffix_start_nb + f);
+    if (actual != actuals[f] || apparent < 0
+        || filemirror_actual_blocknumber(scalpel_state.filemirror,
+            apparent) != actual
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      result = 0;
+      break;
+    }
+  }
+  if (png_reassembly_yield_requested(candidate)) {
+    result = -1;
+  }
+  if (result > 0) {
+    PNGReassemblyPrivateState search;
+    png_reassembly_private_save(&search, local);
+    PNGCarveState old = *local;
+    *local = *fresh;
+    *fresh = old;
+    fresh->solver_ctx = NULL;
+    png_reassembly_private_restore(local, &search);
+  }
+  png_free_carve_state((void **)&fresh);
+  return result;
+}
+
+static inline int png_solver_confirm_mapped_progress(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t target, uint64_t suffix_start_nb);
+
+// Confirm an already materialized trial without inheriting its parser state.
+// A successful return must move the decoded frontier, not just pass a CRC.
+static inline int png_solver_confirm_mapped_progress(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t target, uint64_t suffix_start_nb) {
+  uint64_t blocks = blockvector_get_num_blocks(candidate->b);
+  if (target <= local->last_chunk_crc_pos
+      || target > blockvector_get_data_length(candidate->b)
+      || suffix_start_nb >= blocks
+      || blocks - suffix_start_nb > UINT32_MAX
+      || blocks - suffix_start_nb > SIZE_MAX / sizeof(int64_t)) {
+    return 0;
+  }
+  uint32_t count = (uint32_t)(blocks - suffix_start_nb);
+  int64_t *actuals = (int64_t *)malloc((size_t)count * sizeof(*actuals));
+  if (!actuals) {
+    // The optional confirmation snapshot is retryable search storage.
+    return -1;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    if (png_reassembly_yield_requested(candidate)) {
+      free(actuals);
+      return -1;
+    }
+    actuals[i] = blockvector_get_actual_blocknumber(candidate->b,
+        suffix_start_nb + i);
+    if (actuals[i] < 0) {
+      free(actuals);
+      return 0;
+    }
+  }
+  int result = png_solver_two_anchor_confirm(candidate, local, target,
+      suffix_start_nb, count, actuals);
+  free(actuals);
+  return result;
+}
+
+static inline int png_solver_local_run(CarveInfo *candidate,
+    PNGCarveState *local, PNGCrcHashTable *ht, uint64_t suffix_start_nb,
+    uint32_t fill_needed, uint64_t crc_pos, long idat_sz);
+
+// Try the current physical continuation before choosing a nonlocal chunk.
+// No negative result is cached: reentry checks current bytes, map and coverage,
+// leaving the global search cursor intact on rejection or resource refusal.
+static inline int png_solver_local_run(CarveInfo *candidate,
+    PNGCarveState *local, PNGCrcHashTable *ht, uint64_t suffix_start_nb,
+    uint32_t fill_needed, uint64_t crc_pos, long idat_sz) {
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  const unsigned char *data = (const unsigned char *)
+      blockvector_get_data_pointer(candidate->b);
+  if (!bs || !data || !ht || !ht->actual_valid || ht->actual_count <= 0
+      || !suffix_start_nb || suffix_start_nb > UINT64_MAX / bs
+      || suffix_start_nb * bs != length
+      || blockvector_get_num_blocks(candidate->b) != suffix_start_nb
+      || crc_pos > length || idat_sz <= 0
+      || (uint64_t)idat_sz > PNG_MAX_IDAT_BODY_LEN
+      || crc_pos > UINT64_MAX - 12 - (uint64_t)idat_sz) {
+    return 0;
+  }
+  int64_t last = blockvector_get_actual_blocknumber(candidate->b,
+      suffix_start_nb - 1);
+  if (last < 0 || last >= ht->actual_count) {
+    return 0;
+  }
+  // Adjacent IDAT chunks need not have equal lengths. Complete a partial
+  // header from the physical tail without changing the candidate or parser.
+  // These bytes only size a trial; CRC and fresh decoding remain mandatory.
+  uint64_t header_bytes = length - crc_pos;
+  if (header_bytes < 8) {
+    unsigned char header[8];
+    if (header_bytes > 0) {
+      memcpy(header, data + crc_pos, (size_t)header_bytes);
+    }
+    for (uint64_t i = header_bytes; i < sizeof(header); i++) {
+      if (png_reassembly_yield_requested(candidate)) {
+        return -1;
+      }
+      uint64_t delta = i - header_bytes;
+      uint64_t step = delta / bs + 1;
+      if (step >= (uint64_t)(ht->actual_count - last)) {
+        return 0;
+      }
+      int64_t actual = last + (int64_t)step;
+      int64_t apparent = filemirror_apparent_blocknumber(
+          scalpel_state.filemirror, actual);
+      if (!ht->actual_valid[actual] || apparent < 0
+          || filemirror_actual_blocknumber(scalpel_state.filemirror,
+              apparent) != actual
+          || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+        return 0;
+      }
+      uint64_t available = 0;
+      const unsigned char *bytes = (const unsigned char *)
+          filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+              actual, &available);
+      if (!bytes || delta % bs >= available) {
+        return 0;
+      }
+      header[i] = bytes[delta % bs];
+    }
+    uint32_t size = LG(header);
+    if (memcmp(header + 4, "IDAT", 4) || size == 0
+        || size > PNG_MAX_IDAT_BODY_LEN || crc_pos > UINT64_MAX - 12 - size) {
+      return 0;
+    }
+    idat_sz = (long)size;
+  }
+  uint64_t length_bytes = header_bytes < 4 ? header_bytes : 4;
+  for (uint64_t i = 0; i < length_bytes; i++) {
+    uint8_t expected = (uint8_t)((uint32_t)idat_sz >> (24 - 8 * i));
+    if (data[crc_pos + i] != expected) {
+      return 0;
+    }
+  }
+  uint64_t type_bytes = header_bytes > 4 ? header_bytes - 4 : 0;
+  if (type_bytes > 4) {
+    type_bytes = 4;
+  }
+  if (type_bytes > 0
+      && memcmp(data + crc_pos + 4, "IDAT", (size_t)type_bytes)) {
+    return 0;
+  }
+  uint64_t target = crc_pos + 12 + (uint64_t)idat_sz;
+  uint64_t end_blocks = target / bs + (target % bs != 0);
+  if (target <= length
+      || target > scalpel_state.search_specs[candidate->needleidx].MAXIMUMSIZE
+      || end_blocks <= suffix_start_nb
+      || end_blocks > UINT64_MAX / bs
+      || (header_bytes >= 8 && end_blocks - suffix_start_nb > fill_needed)
+      || end_blocks - suffix_start_nb > UINT32_MAX
+      || end_blocks - suffix_start_nb > SIZE_MAX / sizeof(int64_t)) {
+    return 0;
+  }
+  uint32_t count = (uint32_t)(end_blocks - suffix_start_nb);
+  if ((uint64_t)count >= (uint64_t)(ht->actual_count - last)) {
+    return 0;
+  }
+  // A contiguous proposal has no internal duplicates. Check its entire range
+  // against every retained slot without a per-block quadratic prefix scan.
+  for (uint64_t i = 0; i < suffix_start_nb; i++) {
+    if ((i & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      return -1;
+    }
+    int64_t a = blockvector_get_actual_blocknumber(candidate->b, i);
+    if (a < 0 || a >= ht->actual_count || (a > last && a <= last + count)) {
+      return 0;
+    }
+  }
+  int64_t *actuals = (int64_t *)malloc((size_t)count * sizeof(*actuals));
+  if (!actuals) {
+    // Optional proposal storage failure is retryable, not a rejected run.
+    return -1;
+  }
+  int result = 0;
+  for (uint32_t f = 0; f < count; f++) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    int64_t a = last + 1 + f;
+    int64_t ap = filemirror_apparent_blocknumber(scalpel_state.filemirror, a);
+    if (!ht->actual_valid[a] || ap < 0
+        || filemirror_actual_blocknumber(scalpel_state.filemirror, ap) != a
+        || filemirror_actual_block_covered(scalpel_state.filemirror, a)) {
+      goto done;
+    }
+    actuals[f] = a;
+  }
+  png_solver_resize_trial(candidate, end_blocks);
+  for (uint32_t f = 0; f < count; f++) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    int64_t a = actuals[f];
+    int64_t ap = filemirror_apparent_blocknumber(scalpel_state.filemirror, a);
+    if (ap < 0 || filemirror_actual_blocknumber(scalpel_state.filemirror, ap) != a
+        || filemirror_actual_block_covered(scalpel_state.filemirror, a)) {
+      goto done;
+    }
+    blockvector_set_apparent_blocknumber(candidate->b, suffix_start_nb + f, ap);
+    inflate_blockvector_single_block(candidate->b, suffix_start_nb + f);
+  }
+  data = (const unsigned char *)blockvector_get_data_pointer(candidate->b);
+  if (memcmp(data + crc_pos + 4, "IDAT", 4) == 0
+      && LG(data + crc_pos) == (uint64_t)idat_sz
+      && crc32(0, data + crc_pos + 4, (uInt)idat_sz + 4) == LG(data + target - 4)) {
+    result = png_solver_two_anchor_confirm(candidate, local, target,
+        suffix_start_nb, count, actuals);
+    if (result > 0) {
+      png_solver_resume_reset(local);
+      png_gap_resume_reset(local);
+    }
+  }
+done:
+  if (result <= 0) {
+    resize_blockvector(candidate->b, suffix_start_nb);
+    blockvector_set_data_length(candidate->b, length);
+  }
+  free(actuals);
+  return result;
+}
+
+typedef struct PNGTwoAnchorCRC {
+  uint32_t head_crc;
+  uint32_t tail_crc;
+  bool head_ok;
+  bool tail_ok;
+} PNGTwoAnchorCRC;
+
+// A bounded extension of the small M=3 anchored split: q blocks follow the
+// retained physical tail; the remaining blocks end at an indexed CRC suffix.
+// Ordinary indexed geometry uses M>=5. Split-marker geometry uses a physical
+// suffix scan, including q=0 (one run) and small fills; its early dispatch
+// isolates phase 6 from the ordinary M=2/3/4 and GAP solvers.
+// CRC preparation is O(F) per suffix and split enumeration is O(S*F). This
+// does not enumerate arbitrary pairs of physical starts or multi-run chains.
+static inline int png_solver_two_anchor_run(CarveInfo *candidate,
+    PNGCarveState *local, PNGCrcHashTable *ht, uint64_t suffix_start_nb,
+    uint32_t fill_needed, uint64_t crc_pos, long idat_sz) {
+  uint64_t bs = scalpel_state.blocksize;
+  uint64_t length = blockvector_get_data_length(candidate->b);
+  const unsigned char *data = (const unsigned char *)
+      blockvector_get_data_pointer(candidate->b);
+  if (!bs || !data || !ht->actual_crc || !ht->actual_valid
+      || ht->actual_count <= 0
+      || (uint64_t)ht->actual_count > SIZE_MAX || !fill_needed
+      || fill_needed > (uint64_t)ht->actual_count || !suffix_start_nb
+      || suffix_start_nb > UINT64_MAX / bs
+      || suffix_start_nb * bs != length
+      || blockvector_get_num_blocks(candidate->b) != suffix_start_nb
+      || crc_pos > length || length - crc_pos < 8 || idat_sz <= 0
+      || (uint64_t)idat_sz > PNG_MAX_IDAT_BODY_LEN
+      || crc_pos > UINT64_MAX - 12 - (uint64_t)idat_sz
+      || memcmp(data + crc_pos + 4, "IDAT", 4)
+      || LG(data + crc_pos) != (uint64_t)idat_sz) {
+    return 0;
+  }
+  uint64_t target = crc_pos + 12 + (uint64_t)idat_sz;
+  uint64_t crc_field = target - 4;
+  uint32_t middle = fill_needed - 1;
+  uint64_t partial = crc_field % bs;
+  bool split_marker = partial + 4 <= bs && partial + 12 > bs;
+  uint32_t first_split = split_marker ? 0 : 1;
+  if (crc_field < length || partial + 4 > bs
+      || (!split_marker && (fill_needed < 6 || !ht->marker_buckets))
+      || CEILDIV(target, bs) != suffix_start_nb + fill_needed
+      || sizeof(PNGTwoAnchorCRC) > SIZE_MAX / (size_t)fill_needed
+      || sizeof(int64_t) > SIZE_MAX / (size_t)fill_needed) {
+    return 0;
+  }
+
+  unsigned char *eligible = (unsigned char *)malloc((size_t)ht->actual_count);
+  PNGTwoAnchorCRC *runs = (PNGTwoAnchorCRC *)calloc(fill_needed, sizeof(*runs));
+  int64_t *actuals = (int64_t *)malloc((size_t)fill_needed * sizeof(*actuals));
+  if (!eligible || !runs || !actuals) {
+    // Optional search storage refusal preserves the proposal for retry.
+    free(eligible);
+    free(runs);
+    free(actuals);
+    return -1;
+  }
+  int result = 0;
+  XXH3_state_t hash;
+  XXH3_64bits_reset(&hash);
+  const uint64_t domain = UINT64_C(0x504e4732414e4348);
+  XXH3_64bits_update(&hash, &domain, sizeof(domain));
+  XXH3_64bits_update(&hash, &bs, sizeof(bs));
+  XXH3_64bits_update(&hash, &crc_pos, sizeof(crc_pos));
+  XXH3_64bits_update(&hash, &target, sizeof(target));
+  XXH3_64bits_update(&hash, &fill_needed, sizeof(fill_needed));
+  XXH3_64bits_update(&hash, &split_marker, sizeof(split_marker));
+  for (uint64_t p = 0; p < length;) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    size_t n = (size_t)(length - p > 4096 ? 4096 : length - p);
+    XXH3_64bits_update(&hash, data + p, n);
+    p += n;
+  }
+  for (int64_t a = 0; a < ht->actual_count; a++) {
+    if ((a & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    int64_t ap = filemirror_apparent_blocknumber(scalpel_state.filemirror, a);
+    bool covered = filemirror_actual_block_covered(scalpel_state.filemirror, a);
+    eligible[a] = ht->actual_valid[a] && !covered && ap >= 0
+        && filemirror_actual_blocknumber(scalpel_state.filemirror, ap) == a;
+    XXH3_64bits_update(&hash, &ap, sizeof(ap));
+    XXH3_64bits_update(&hash, &covered, sizeof(covered));
+    XXH3_64bits_update(&hash, &ht->actual_valid[a], sizeof(ht->actual_valid[a]));
+    XXH3_64bits_update(&hash, &ht->actual_crc[a], sizeof(ht->actual_crc[a]));
+  }
+  int64_t last = -1;
+  for (uint64_t i = 0; i < suffix_start_nb; i++) {
+    if ((i & 255) == 0 && png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    int64_t a = blockvector_get_actual_blocknumber(candidate->b, i);
+    if (a < 0 || a >= ht->actual_count || eligible[a] == 2) {
+      goto done;
+    }
+    eligible[a] = 2;
+    last = a;
+    XXH3_64bits_update(&hash, &a, sizeof(a));
+  }
+  uint32_t type_pos = (uint32_t)(partial + 8);
+  PNGMarkerEntry *first = split_marker ? NULL : png_crc_marker_find(ht, type_pos);
+  int64_t count = split_marker ? ht->actual_count : 0;
+  for (PNGMarkerEntry *m = first; m; m = png_crc_marker_next(m, type_pos)) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    if (count == INT64_MAX) {
+      goto done;
+    }
+    count++;
+    XXH3_64bits_update(&hash, &m->entry->actual_block,
+        sizeof(m->entry->actual_block));
+  }
+  uint64_t universe = XXH3_64bits_digest(&hash);
+  bool resume = local->solver_phase == 6
+      && local->solver_suffix_nb == suffix_start_nb
+      && local->solver_m4_universe_hash == universe
+      && local->solver_suffix_idx >= 0 && local->solver_suffix_idx <= count
+      && local->solver_right_idx >= first_split
+      && local->solver_right_idx <= middle;
+  if (!resume) {
+    png_solver_resume_reset(local);
+    local->solver_phase = 6;
+    local->solver_suffix_nb = suffix_start_nb;
+    local->solver_m4_universe_hash = universe;
+    local->solver_right_idx = first_split;
+  }
+  if (local->solver_suffix_idx == count) {
+    goto done;
+  }
+  runs[0].head_ok = true;
+  runs[0].head_crc = crc32(0, data + crc_pos + 4,
+      (uInt)(length - crc_pos - 4));
+  for (uint32_t q = 1; q <= middle; q++) {
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    if ((uint64_t)q >= (uint64_t)(ht->actual_count - last)) {
+      break;
+    }
+    int64_t a = last + q;
+    runs[q].head_ok = runs[q - 1].head_ok && eligible[a] == 1;
+    runs[q].head_crc = png_crc_apply_forward(ht->block_forward,
+        runs[q - 1].head_crc) ^ ht->actual_crc[a];
+  }
+  PNGMarkerEntry *m = first;
+  for (int64_t si = 0; si < count;
+      si++, m = split_marker ? NULL : png_crc_marker_next(m, type_pos)) {
+    if (si < local->solver_suffix_idx) {
+      continue;
+    }
+    if (png_reassembly_yield_requested(candidate)) {
+      result = -1;
+      goto done;
+    }
+    int64_t end = split_marker ? si : m->entry->actual_block;
+    if (end < 0 || end >= ht->actual_count || eligible[end] != 1) {
+      local->solver_suffix_idx = si + 1;
+      local->solver_right_idx = first_split;
+      continue;
+    }
+    uint64_t available = 0;
+    const unsigned char *tail = (const unsigned char *)
+        filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+            end, &available);
+    if (!tail || available < partial + (split_marker ? 4 : 12)) {
+      result = -1;
+      goto done;
+    }
+    uint32_t stored = LG(tail + partial);
+    runs[middle].tail_ok = true;
+    runs[middle].tail_crc = crc32(0, tail, (uInt)partial);
+    for (uint32_t q = middle; q > first_split; q--) {
+      if (png_reassembly_yield_requested(candidate)) {
+        result = -1;
+        goto done;
+      }
+      int64_t a = end - (middle - q + 1);
+      runs[q - 1].tail_ok = a >= 0 && runs[q].tail_ok && eligible[a] == 1;
+      runs[q - 1].tail_crc = a >= 0
+          ? (uint32_t)crc32_combine(ht->actual_crc[a], runs[q].tail_crc,
+              (z_off_t)((uint64_t)(middle - q) * bs + partial)) : 0;
+    }
+    for (uint32_t q = (uint32_t)local->solver_right_idx; q <= middle; q++) {
+      local->solver_suffix_idx = si;
+      local->solver_right_idx = q;
+      if (png_reassembly_yield_requested(candidate)) {
+        result = -1;
+        goto done;
+      }
+      int64_t start = end - (middle - q);
+      bool overlap = runs[q].head_ok
+          && start <= last + (int64_t)q && end >= last + 1;
+      if (runs[q].head_ok && runs[q].tail_ok && !overlap
+          && (uint32_t)crc32_combine(runs[q].head_crc, runs[q].tail_crc,
+              (z_off_t)((uint64_t)(middle - q) * bs + partial)) == stored) {
+        png_solver_resize_trial(candidate, suffix_start_nb + fill_needed);
+        bool mapped = true;
+        for (uint32_t f = 0; f < fill_needed; f++) {
+          if (png_reassembly_yield_requested(candidate)) {
+            result = -1;
+            goto done;
+          }
+          int64_t a = f < q ? last + 1 + f : start + (f - q);
+          int64_t ap = filemirror_apparent_blocknumber(scalpel_state.filemirror, a);
+          actuals[f] = a;
+          if (ap < 0 || filemirror_actual_blocknumber(
+                  scalpel_state.filemirror, ap) != a
+              || filemirror_actual_block_covered(scalpel_state.filemirror, a)) {
+            mapped = false;
+            break;
+          }
+          blockvector_set_apparent_blocknumber(candidate->b, suffix_start_nb + f, ap);
+          inflate_blockvector_single_block(candidate->b, suffix_start_nb + f);
+        }
+        if (mapped) {
+          const unsigned char *trial = (const unsigned char *)
+              blockvector_get_data_pointer(candidate->b);
+          if (crc32(0, trial + crc_pos + 4, (uInt)idat_sz + 4) == stored
+              && LG(trial + crc_field) == stored) {
+            result = png_solver_two_anchor_confirm(candidate, local, target,
+                suffix_start_nb, fill_needed, actuals);
+            if (result > 0) {
+              png_solver_resume_reset(local);
+              png_gap_resume_reset(local);
+              result = 2;
+              goto done;
+            }
+            if (result < 0) {
+              goto done;
+            }
+          }
+        }
+        resize_blockvector(candidate->b, suffix_start_nb);
+        blockvector_set_data_length(candidate->b, length);
+      }
+      local->solver_right_idx = q + 1;
+    }
+    local->solver_suffix_idx = si + 1;
+    local->solver_right_idx = first_split;
+  }
+done:
+  if (result <= 0) {
+    resize_blockvector(candidate->b, suffix_start_nb);
+    blockvector_set_data_length(candidate->b, length);
+  }
+  free(eligible);
+  free(runs);
+  free(actuals);
+  return result;
+}
+
+static inline int png_solver_verified_frontier_run(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t suffix_start_nb, uint32_t fill_needed,
+    uint64_t crc_pos, long idat_sz, bool have_header);
+
+// Try a bounded, CRC-checked run before tentative decoding can extend the
+// fixed prefix into unrelated data. Existing in-flight searches retain priority.
+static inline int png_solver_verified_frontier_run(CarveInfo *candidate,
+    PNGCarveState *local, uint64_t suffix_start_nb, uint32_t fill_needed,
+    uint64_t crc_pos, long idat_sz, bool have_header) {
+  uint64_t bs = scalpel_state.blocksize;
+  if (!candidate || !candidate->b || !local || !bs || !crc_pos
+      || !have_header || idat_sz <= 0
+      || fill_needed < 6 || fill_needed > PNG_GAP_INDEX_MAX_M + 1
+      || suffix_start_nb != crc_pos / bs + (crc_pos % bs != 0)
+      || (local->solver_phase && local->solver_phase != 6)
+      || local->m2_resume.active || local->bbk_resume_active
+      || local->d1_resume_valid || local->gap_fast_resume_valid) {
+    return 0;
+  }
+  PNGCrcHashTable *ht = png_ensure_crc_table(candidate->needleidx);
+  if (!ht) {
+    // Allocation refusal is not an exhausted search; keep this frontier.
+    return -1;
+  }
+  int result = png_solver_local_run(candidate, local, ht,
+      suffix_start_nb, fill_needed, crc_pos, idat_sz);
+  if (result == 0) {
+    result = png_solver_two_anchor_run(candidate, local, ht,
+        suffix_start_nb, fill_needed, crc_pos, idat_sz);
+  }
+  return result;
+}
+
 // Returns: 0 = not found, 1 = contiguous fast path (definitive),
 //          2 = algebraic MitM match (needs validation).
 static inline int png_crc_solve_idat(
@@ -9400,7 +10600,7 @@ static inline int png_crc_solve_idat(
   }
   if (total_apparent <= 0 || last_block < -1
       || (uint64_t)fill_needed > (uint64_t)total_apparent
-      || last_block >= total_apparent - (int64_t)fill_needed) {
+      || last_block >= total_apparent) {
     return 0;
   }
 
@@ -9447,7 +10647,11 @@ static inline int png_crc_solve_idat(
     _hit; })
 
   PNGCrcHashTable *ht = png_ensure_crc_table(candidate->needleidx);
-  if (!ht || ht->total_entries == 0) {
+  if (!ht) {
+    // An interrupted/private index is not an exhausted search.
+    return -1;
+  }
+  if (ht->total_entries == 0) {
     return 0;
   }
   uint64_t table_epoch = atomic_load_explicit(&png_crc_table_epoch,
@@ -9477,6 +10681,27 @@ static inline int png_crc_solve_idat(
   uint64_t crc_region_end = type_start + crc_region_len;
   uint64_t crc_field_pos = crc_region_end;  // stored CRC starts here
 
+  int local_run = png_solver_local_run(candidate, local, ht,
+      suffix_start_nb, fill_needed, crc_pos, idat_sz);
+  if (local_run != 0) {
+    return local_run;
+  }
+
+  // A marker split across blocks cannot appear in the per-block index.
+  // Keep this bounded path separate from the indexed arbitrary-block solver.
+  if ((crc_field_pos % bs) + 4 <= bs
+      && (crc_field_pos % bs) + 12 > bs
+      && CEILDIV(crc_field_pos + 4, bs) == suffix_start_nb + fill_needed) {
+    return png_solver_two_anchor_run(candidate, local, ht,
+        suffix_start_nb, fill_needed, crc_pos, idat_sz);
+  }
+
+  // The split-marker scan above does not require a full forward run. Keep
+  // that original admission bound for the ordinary solvers below only.
+  if (last_block >= total_apparent - (int64_t)fill_needed) {
+    return 0;
+  }
+
   // Step 1: Classify fill blocks.
   // Identify full middle blocks (entirely within CRC region)
   // and boundary blocks (partial overlap).
@@ -9494,6 +10719,17 @@ static inline int png_crc_solve_idat(
   }
   uint32_t M = (last_full_plus1 > first_full)
       ? (last_full_plus1 - first_full) : 0;
+
+  if (M >= 5 && first_full == 0 && last_full_plus1 == fill_needed - 1
+      && blockvector_get_num_blocks(candidate->b) == suffix_start_nb
+      && blockvector_get_data_length(candidate->b) == suffix_start_nb * (uint64_t)bs) {
+    int anchored = png_solver_two_anchor_run(candidate, local, ht,
+        suffix_start_nb, fill_needed, crc_pos, idat_sz);
+    if (anchored != 0) {
+      return anchored;
+    }
+  }
+
 
   if (png_trace_this) {
     lock_fprintf(stdout,
@@ -10435,7 +11671,14 @@ static inline int png_crc_solve_idat(
       }
     }
 
-    PNGGapWindowTable *gap_index = png_gap_window_table_get(ht, M);
+    bool gap_retry = false;
+    PNGGapWindowTable *gap_index = png_gap_window_table_get_checked(ht, M,
+        &gap_retry);
+    if (gap_retry) {
+      free(suffix_cands);
+      resize_blockvector(candidate->b, suffix_start_nb);
+      return -1;
+    }
     uint32_t gap_suffix_inv[32];
     if (gap_index
         && png_crc_inverse_for_len((z_off_t)suffix_partial_len,
@@ -11063,7 +12306,14 @@ static inline int png_crc_solve_idat(
 
       uint32_t inv_after0[32];
       bool inv_after0_ok = png_crc_inverse_for_len(after[0], inv_after0);
-      PNGGapWindowTable *pair_index = png_gap_window_table_get(ht, 2);
+      bool pair_retry = false;
+      PNGGapWindowTable *pair_index = png_gap_window_table_get_checked(ht, 2,
+          &pair_retry);
+      if (pair_retry) {
+        free(suffix_cands);
+        resize_blockvector(candidate->b, suffix_start_nb);
+        return -1;
+      }
       uint32_t pair_after_inv[32];
       bool pair_after_inv_ok = png_crc_inverse_for_len(after[1],
           pair_after_inv);
@@ -11873,6 +13123,9 @@ static inline int png_crc_solve_idat(
     // diff when the suffix block is also displaced.
     // ================================================================
     if (right_count == 2 && !solved) {
+      // Fast-path trials can replace allocated storage or switch to the mmap view.
+      data = blockvector_get_data_pointer(candidate->b);
+      dl = blockvector_get_data_length(candidate->b);
       // Get contiguous block CRCs for the 3 middle positions.
       // Compute mid_crc directly from BV data — always correct after
       // inflate, works for ANY block type (zero fill, random fill, etc.).
@@ -11883,7 +13136,7 @@ static inline int png_crc_solve_idat(
       for (int mi = 0; mi < 3; mi++) {
         uint32_t fidx = first_full + mi;
         uint64_t blk_byte = (suffix_start_nb + fidx) * (uint64_t)bs;
-        if (blk_byte + bs <= dl) {
+        if (data && blk_byte + bs <= dl) {
           mid_crc[mi] = crc32(crc32(0, NULL, 0),
               (const unsigned char *)(data + blk_byte), (uInt)bs);
         }
@@ -12172,7 +13425,12 @@ static inline int png_crc_solve_idat(
 
             uint32_t target_all = diff ^ shifted_contig[0]
                 ^ shifted_contig[1] ^ shifted_contig[2];
-            PNGGapWindowTable *pair_index = png_gap_window_table_get(ht, 2);
+            bool pair_retry = false;
+            PNGGapWindowTable *pair_index = png_gap_window_table_get_checked(ht, 2,
+                &pair_retry);
+            if (pair_retry) {
+              PNG_M3_PAUSE(5, 0, 0, 0);
+            }
             uint32_t pair_after_inv[32];
             bool pair_after_inv_ok = png_crc_inverse_for_len(after[1],
                 pair_after_inv);
@@ -14167,10 +15425,8 @@ png_reassembly_restart:
       // metadata before the first IDAT: the next proof point is the current
       // ancillary chunk's CRC, not an image-data CRC.
       long idat_sz = 0;
-      if (local->idat_data_sz > 0
-          && local->idat_data_start == crc_pos + 8) {
-        idat_sz = local->idat_data_sz;
-      }
+      bool have_next_chunk_header = false;
+      bool have_cached_chunk_geometry = false;
       // Read actual chunk size from BV data.  crc_pos = curpos AFTER the
       // last verified CRC = start of next chunk.  For IDAT this also fixes
       // stale idat_data_sz when the last IDAT is shorter than preceding ones.
@@ -14209,19 +15465,12 @@ png_reassembly_restart:
             p = nxt;
           }
         }
-        if (bvd && crc_pos + 8 <= bvdl
-            && png_chunk_type_is_ascii(bvd + crc_pos + 4)
-            && !(bvd[crc_pos + 4] == 'I' && bvd[crc_pos + 5] == 'E'
-                 && bvd[crc_pos + 6] == 'N' && bvd[crc_pos + 7] == 'D')) {
-          long actual_sz = (long)(((uint32_t)bvd[crc_pos] << 24)
-                                | ((uint32_t)bvd[crc_pos + 1] << 16)
-                                | ((uint32_t)bvd[crc_pos + 2] << 8)
-                                | (uint32_t)bvd[crc_pos + 3]);
-          if (actual_sz > 0
-              && (uint64_t)actual_sz <= PNG_MAX_IDAT_BODY_LEN) {
-            idat_sz = actual_sz;
-          }
-        }
+        idat_sz = png_reassembly_chunk_size(bvd, bvdl, crc_pos, local,
+            &have_next_chunk_header);
+        have_cached_chunk_geometry = !have_next_chunk_header && idat_sz > 0
+            && crc_pos <= UINT64_MAX - 8
+            && local->idat_data_start == crc_pos + 8
+            && local->idat_data_sz == idat_sz;
       }
 
       // Trim BV to the last verified CRC boundary block.
@@ -14311,25 +15560,7 @@ png_reassembly_restart:
             first_idat_body_size, first_idat_crc_pos);
       }
 
-      if (idat_sz <= 0 && crc_pos > 0) {
-        uint64_t inferred_idat_sz = 0;
-        if (have_first_idat && first_idat_body_size > 0
-            && crc_pos == first_idat_crc_pos + 4) {
-          inferred_idat_sz = first_idat_body_size;
-        } else if (local->last_idat_crc_pos == crc_pos
-            && local->prev_idat_crc_pos > 0
-            && crc_pos > local->prev_idat_crc_pos + 12) {
-          inferred_idat_sz = crc_pos - local->prev_idat_crc_pos - 12;
-        }
-        if (inferred_idat_sz > 0
-            && inferred_idat_sz <= (uint64_t)PNG_MAX_IDAT_BODY_LEN) {
-          /* The next header is often just beyond the trimmed CRC frontier.
-           * Use the previous verified IDAT size as a solver target only;
-           * candidates still must pass CRC and next-chunk marker checks. */
-          idat_sz = (long)inferred_idat_sz;
-        }
-      }
-
+png_suffix_geometry:
       if (crc_pos > 0 && idat_sz > 0) {
         // Post-CRC with known IDAT: exact chunk fill.
         // Must use byte positions to account for chunk start
@@ -14577,12 +15808,15 @@ png_reassembly_restart:
       }
 
       if (crc_pos > 0 && idat_sz > 0) {
-        // POST-CRC: GALLOP FIRST, then solver at boundaries.
+        int solver_result = png_solver_verified_frontier_run(candidate,
+            local, suffix_start_nb, fill_needed, crc_pos, idat_sz,
+            have_next_chunk_header);
+        // POST-CRC: prefer a bounded proved run, then gallop and solve.
         //
         // Step 1: Try contiguous extension (cheap).  If the fragmentation
         // boundary is behind us, the next blocks are contiguous and
         // pngcheck can verify them without the solver.
-        {
+        if (solver_result == 0) {
           int64_t gal_ab = last_block + 1;
           int64_t max_ab = (int64_t)filemirror_apparent_blocks(
               scalpel_state.filemirror);
@@ -14659,7 +15893,14 @@ png_reassembly_restart:
 	              suffix_found = true;
 	              continue;  // gallop again from new position
 	            }
-	            if (local->retry_crc_pos != crc_pos
+	            if (png_reassembly_refresh_geometry(candidate, local,
+	                    crc_pos, &idat_sz, &have_next_chunk_header,
+	                    have_cached_chunk_geometry)) {
+	              resize_blockvector(candidate->b, suffix_start_nb);
+	              blockvector_set_data_length(candidate->b, suffix_start_dl);
+	              goto png_suffix_geometry;
+	            }
+	            if (have_next_chunk_header && local->retry_crc_pos != crc_pos
 	                && fill_needed > PNG_POSTCRC_SMALL_SOLVER_FILL_MAX
 	                && gsvt >= suffix_start_dl + scalpel_state.blocksize - 1) {
 	              uint64_t idat_crc_field_pos =
@@ -14685,15 +15926,20 @@ png_reassembly_restart:
 	          }
 	        }
 
-        if (!suffix_found && baseline_available
+        // A parsed previous-IDAT size is also a bounded search hypothesis
+        // when the next header is displaced. The solver still requires its
+        // CRC/marker and decoder checks; the hint alone commits no bytes.
+
+        if (solver_result == 0 && !suffix_found && baseline_available
             && local && local->gap_fast_exhausted
             && fill_needed >= PNG_GAP_INDEX_MAX_M
             && crc_pos > 0 && idat_sz > 0) {
           PNGCrcHashTable *pre_bbk_ht =
               png_ensure_crc_table(candidate->needleidx);
-          int pre_bbk_rc = png_bbk_current_idat_subrun_solve(candidate,
-              pre_bbk_ht, suffix_start_nb, fill_needed, last_block,
-              crc_pos, idat_sz);
+          int pre_bbk_rc = pre_bbk_ht
+              ? png_bbk_current_idat_subrun_solve(candidate, pre_bbk_ht,
+                  suffix_start_nb, fill_needed, last_block, crc_pos, idat_sz)
+              : -1;
           if (pre_bbk_rc < 0) {
             continue;
           }
@@ -14708,9 +15954,11 @@ png_reassembly_restart:
 
         // Step 2: Gallop failed — fragmentation boundary is HERE.
         // Invoke the CRC solver for the NEXT SINGLE IDAT.
-        int solver_result = png_crc_solve_idat(candidate, local,
-            suffix_start_nb, fill_needed, last_block, total_apparent,
-            crc_pos, idat_sz, work, uuidp, uuidc);
+        if (solver_result == 0) {
+          solver_result = png_crc_solve_idat(candidate, local,
+              suffix_start_nb, fill_needed, last_block, total_apparent,
+              crc_pos, idat_sz, work, uuidp, uuidc);
+        }
         if (solver_result == -1) {
           state_published = true;
           if (png_reassembly_checkpoint_candidate(work->id,
@@ -14795,6 +16043,15 @@ png_reassembly_restart:
         // the actual displaced count (typically 1-3 even when fill_needed=12).
         if (!suffix_found && crc_pos > 0 && idat_sz > 0) {
           PNGCrcHashTable *bbk_ht = png_ensure_crc_table(candidate->needleidx);
+          if (!bbk_ht) {
+            state_published = true;
+            if (png_reassembly_checkpoint_candidate(work->id,
+                    local_carvehashkey, local, candidate, uuidp, uuidc)) {
+              goto done_do_not_write_candidate;
+            }
+            state_published = false;
+            goto png_reassembly_restart;
+          }
           if (bbk_ht && bbk_ht->total_entries > 0
               && baseline_available) {
             // Place contiguous fill first (baseline).
@@ -14813,6 +16070,11 @@ png_reassembly_restart:
             //   (b) covered by another validated file (wrong PNG block).
             uint32_t *fill_pos = (uint32_t *)malloc(
                 fill_needed * sizeof(uint32_t));
+            uint32_t *retry_fill_pos = NULL;
+            uint32_t *solve_fill_tmp = NULL;
+            if (!fill_pos) {
+              goto png_bbk_allocation_retry;
+            }
             uint32_t n_fill = 0;
             for (uint32_t f = 0; fill_pos && f < fill_needed; f++) {
               int64_t ab = last_block + 1 + (int64_t)f;
@@ -14991,10 +16253,12 @@ png_reassembly_restart:
             if (bbk_have_stored) {
               uint64_t idat_start = bbk_type_start;
               uint64_t idat_end = bbk_type_start + bbk_crc_len;
-              uint32_t *retry_fill_pos = NULL;
               if (n_fill < fill_needed) {
                 retry_fill_pos = (uint32_t *)malloc(
                     fill_needed * sizeof(uint32_t));
+                if (!retry_fill_pos) {
+                  goto png_bbk_allocation_retry;
+                }
               }
               for (uint32_t sti = 0;
                    sti < suffix_trial_count && !suffix_found;
@@ -15019,21 +16283,23 @@ png_reassembly_restart:
 
                 uint32_t *solve_fill_pos = fill_pos;
                 uint32_t solve_n_fill = n_fill;
-                uint32_t *solve_fill_tmp = NULL;
+                solve_fill_tmp = NULL;
                 if (bbk_suffix_fixed && n_fill > 0) {
                   solve_fill_tmp = (uint32_t *)malloc(
                       n_fill * sizeof(uint32_t));
-                  if (solve_fill_tmp) {
-                    solve_n_fill = png_bbk_copy_fill_positions_excluding(
-                        solve_fill_tmp, fill_pos, n_fill, true, suffix_pos);
-                    solve_fill_pos = solve_fill_tmp;
+                  if (!solve_fill_tmp) {
+                    goto png_bbk_allocation_retry;
                   }
+                  solve_n_fill = png_bbk_copy_fill_positions_excluding(
+                      solve_fill_tmp, fill_pos, n_fill, true, suffix_pos);
+                  solve_fill_pos = solve_fill_tmp;
                 }
 
                 int solve_rc = png_bbk_run_solve(candidate, local, bbk_ht,
                     suffix_start_nb, solve_fill_pos, solve_n_fill, last_block,
                     idat_start, idat_end, bbk_crc_len, bbk_stored_crc, false);
                 if (solve_rc < 0) {
+png_bbk_allocation_retry:
                   png_bbk_restore_contiguous_window(candidate,
                       suffix_start_nb, fill_needed, last_block);
                   resize_blockvector(candidate->b, suffix_start_nb);
@@ -15231,25 +16497,30 @@ png_reassembly_restart:
                 skip_crc_ok = (sc_crc == sc_stored);
               }
               if (skip_crc_ok) {
-                bool ssv; uint64_t ssvt;
-                ssv = png_direct_validate(work->id, candidate,
-                    &ssvt, local, uuidp, uuidc);
-                if (ssv) {
-                  goto done_write_candidate;
-                }
-                if (local->last_idat_crc_pos > 0) {
-                  uint64_t trim_blk = (local->last_idat_crc_pos
-                      + (uint64_t)scalpel_state.blocksize - 1)
-                      / (uint64_t)scalpel_state.blocksize;
-                  if (trim_blk < blockvector_get_num_blocks(candidate->b)) {
-                    resize_blockvector(candidate->b, trim_blk);
+                int confirmed = png_solver_confirm_mapped_progress(candidate,
+                    local, sk_crc_field + 4, suffix_start_nb);
+                if (confirmed < 0) {
+                  resize_blockvector(candidate->b, suffix_start_nb);
+                  blockvector_set_data_length(candidate->b, suffix_start_dl);
+                  state_published = true;
+                  if (png_reassembly_checkpoint_candidate(work->id,
+                          local_carvehashkey, local, candidate, uuidp, uuidc)) {
+                    goto done_do_not_write_candidate;
                   }
+                  state_published = false;
+                  goto png_reassembly_restart;
                 }
-                suffix_found = true;
-                continue;
+                if (confirmed > 0) {
+                  resize_blockvector(candidate->b,
+                      CEILDIV(sk_crc_field + 4, scalpel_state.blocksize));
+                  suffix_found = true;
+                  solver_advanced_last_pass = true;
+                  continue;
+                }
               }
-              // CRC didn't pass — trim back, don't keep wrong blocks.
+              // CRC/decode rejection must not retry the unchanged target.
               resize_blockvector(candidate->b, suffix_start_nb);
+              blockvector_set_data_length(candidate->b, suffix_start_dl);
             }
           }
         }
@@ -15296,6 +16567,13 @@ png_reassembly_restart:
             // CRC advanced — contiguous fill is working
             suffix_found = true;
             continue;
+          }
+          if (crc_pos > 0 && png_reassembly_refresh_geometry(candidate,
+                  local, crc_pos, &idat_sz, &have_next_chunk_header,
+                  have_cached_chunk_geometry)) {
+            resize_blockvector(candidate->b, suffix_start_nb);
+            blockvector_set_data_length(candidate->b, suffix_start_dl);
+            goto png_suffix_geometry;
           }
           if (accept_on_validates_to
               && svt >= suffix_start_dl + scalpel_state.blocksize - 1
@@ -15468,7 +16746,8 @@ png_reassembly_restart:
             uint64_t crc_floor_blocks = 0;
             if (local->last_chunk_crc_pos > 0) {
               crc_floor_blocks =
-                  local->last_chunk_crc_pos / scalpel_state.blocksize;
+                  local->last_chunk_crc_pos / scalpel_state.blocksize
+                  + (local->last_chunk_crc_pos % scalpel_state.blocksize != 0);
               if (crc_floor_blocks < 1) {
                 crc_floor_blocks = 1;
               }

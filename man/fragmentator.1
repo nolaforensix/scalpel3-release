@@ -67,12 +67,12 @@ Override \fBHEADERBLOCKS\fR (integer >= 0).
 
 .TP
 .BI -o " outputfile"
-Override \fBOUTPUTFILE\fR path. The filename must not end in ".frg".
+Override \fBOUTPUTFILE\fR path (at most 2048 bytes). The filename must not end in ".frg".
 The image and its \fI.key\fR file are overwritten if they already exist.
 
 .TP
 .BI -q " blocksize"
-Override \fBBLOCKSIZE\fR. Must be from 512 through 1073741824, inclusive,
+Override \fBBLOCKSIZE\fR. Must be from 512 through 1048576 (1 MiB), inclusive,
 and divisible by 512.
 
 .TP

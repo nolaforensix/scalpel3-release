@@ -602,6 +602,12 @@ static void scalpel_state_serialization(ScalpelState *state, StateSerialization 
   CHECK_IO(fb(&(state->current_priority), sizeof(state->current_priority), 1, fp) == 1, "current_priority");
   CHECK_IO(fb(&(state->block_validation_complete), sizeof(state->block_validation_complete), 1, fp) == 1, "block_validation_complete");
   CHECK_IO(fb(&(state->contiguous_recovery_complete), sizeof(state->contiguous_recovery_complete), 1, fp) == 1, "contiguous_recovery_complete");
+  CHECK_IO(fb(&state->mode_unaligned, sizeof(state->mode_unaligned), 1, fp) == 1, "mode_unaligned");
+  CHECK_IO(fb(&state->unaligned_complete, sizeof(state->unaligned_complete), 1, fp) == 1, "unaligned_complete");
+  CHECK_IO(fb(&state->unaligned_type, sizeof(state->unaligned_type), 1, fp) == 1, "unaligned_type");
+  CHECK_IO(fb(&state->unaligned_after, sizeof(state->unaligned_after), 1, fp) == 1, "unaligned_after");
+  CHECK_IO(fb(&state->unaligned_files, sizeof(state->unaligned_files), 1, fp) == 1, "unaligned_files");
+  CHECK_IO(state->unaligned_type <= state->num_specs, "unaligned cursor");
   CHECK_IO(fb(&(state->F1_initiated), sizeof(state->F1_initiated), 1, fp) == 1, "F1_initiated");
   CHECK_IO(fb(&(state->F2_initiated), sizeof(state->F2_initiated), 1, fp) == 1, "F2_initiated");
   CHECK_IO(fb(&(state->modico_requested), sizeof(state->modico_requested), 1, fp) == 1, "modico_requested");
@@ -895,6 +901,12 @@ static void merge_global_counters(ScalpelState *state1, ScalpelState *state2) {
   merged_state.chopped = state1->chopped + state2->chopped;
   merged_state.block_validation_complete = state1->block_validation_complete || state2->block_validation_complete;
   merged_state.contiguous_recovery_complete = false;
+  merged_state.unaligned_complete = state1->unaligned_complete && state2->unaligned_complete;
+  // Only completed unaligned passes may be merged. Their publications remain
+  // in the original output roots, just like other already written outputs.
+  merged_state.unaligned_type = 0;
+  merged_state.unaligned_after = 0;
+  merged_state.unaligned_files = state1->unaligned_files + state2->unaligned_files;
   merged_state.F1_initiated = state1->F1_initiated || state2->F1_initiated;
   merged_state.F2_initiated = false;
 
@@ -1424,6 +1436,16 @@ int main(int argc, char **argv) {
 
   if (state1.blocksize != state2.blocksize) {
     fprintf(stderr, "Checkpoints have different blocksizes. Aborting.\n");
+    exit(1);
+  }
+
+  if (state1.mode_unaligned != state2.mode_unaligned) {
+    fprintf(stderr, "Checkpoints have different unaligned recovery settings. Aborting.\n");
+    exit(1);
+  }
+
+  if (state1.mode_unaligned && (!state1.unaligned_complete || !state2.unaligned_complete)) {
+    fprintf(stderr, "Finish both -E passes before merging checkpoints; unfinished byte-range cursors cannot be merged safely.\n");
     exit(1);
   }
 

@@ -216,7 +216,16 @@ int main(int argc, char *argv[]) {
     else if (! strcmp(argv[n], "-o")) {
       n++;
       if (n <= argc - 1) {
-	snprintf(server.sun_path, sizeof(server.sun_path), "%s/.scalpel3IPC", argv[n]);
+        int written = snprintf(server.sun_path, sizeof(server.sun_path),
+                               "%s/.scalpel3IPC", argv[n]);
+        if (written < 0 || (size_t)written >= sizeof(server.sun_path)) {
+          fprintf(stderr, "%s", RED);
+          fprintf(stderr,
+                  "IPC socket pathname for -o option is too long (maximum %zu characters including /.scalpel3IPC).\n",
+                  sizeof(server.sun_path) - 1);
+          fprintf(stderr, "%s", BLACK);
+          goto done;
+        }
       }
       else {
         fprintf(stderr, "%s", RED);

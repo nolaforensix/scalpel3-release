@@ -1174,15 +1174,8 @@ static void LR_reassembly_gallop(int id, CarveInfo *candidate, uint64_t *validat
 
   // enter or increase speed of gallop mode
 
-  if (*gallop == 0) {
-    *gallop = scalpel_state.gallop_factor;
-  }
-  else {
-    *gallop *= scalpel_state.gallop_factor;
-    if (*gallop > scalpel_state.gallop_limit) {
-      *gallop = scalpel_state.gallop_limit;
-    }
-  }
+  *gallop = scalpel_next_gallop(*gallop, scalpel_state.gallop_factor,
+                              scalpel_state.gallop_limit);
 
   // try to add 'gallop' additional contiguous blocks and then revalidate, to attempt to decrease
   // the number of calls to the validator for contiguous regions of the candidate

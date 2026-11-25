@@ -33,9 +33,10 @@ hash or other external evidence is available.
 
 ## 3. File-Size Limits And Memory
 
-SQLite, ZIP (including Office packages), RAR, AVI, MOV/MP4, ASF/WMV, MPEG and
+SQLite, ZIP (including Office packages), RAR, AVI, MPEG and
 PFF-family files (PST/OST/PAB) have a default recovery limit of 256 MiB
-(268,435,456 bytes). Files exceeding the applicable limit cannot be recovered
+(268,435,456 bytes). MOV/MP4 and ASF/WMV default to 1 GiB (1,073,741,824
+bytes). Files exceeding the applicable limit cannot be recovered
 in full and may be truncated or rejected. These are conservative recovery
 defaults, not limits of the file formats themselves.
 
@@ -44,3 +45,19 @@ or the named constant it uses in the validator header, then rebuild. Increasing
 these limits can substantially increase memory use: candidates may be allocated
 before their true length is known, and concurrent workers and validator scratch
 buffers add to the total. A per-file limit is not a process-wide RAM budget.
+
+## 4. Graphics Fragment Ambiguity
+
+JPG, GIF, BMP and TIFF data can sometimes be assembled incorrectly while still
+passing structural or decoding checks. Raw pixel data offers little evidence
+of which image it belongs to; even individually valid compressed TIFF strips
+can come from different images. Known incorrect validations remain possible.
+
+Some ambiguous fragmented BMP and TIFF reconstructions are retained as
+non-covering candidates rather than validated files. Review recovered images
+and use independent evidence where available; successful decoding alone does
+not prove that every fragment belongs to the original file.
+
+HEIC recovery determines the file extent from its referenced content. Trailing
+unreferenced boxes or other unused bytes may be omitted, so a complete decoded
+image does not always imply a byte-for-byte copy of the original file.

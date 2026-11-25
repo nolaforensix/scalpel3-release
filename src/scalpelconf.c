@@ -140,6 +140,12 @@
 // state with carving candidates (see below). See scalpel.h for a function prototype for
 // FILEVALIDATOR and then look at one of the established file types (e.g., "abc.h") for an example.
 //
+// Candidate data pointers are borrowed, not permanent. Never save the base pointer or a pointer
+// into its data in validator state, or retain it across operations that resize, inflate, deflate,
+// clone or replace the blockvector's storage. Switching to/from the mmap fast path can also change
+// the address. Store byte offsets instead, reacquire the pointer, and check the current length
+// before accessing those offsets. After changing block mappings, inflate before reading the data.
+//
 // o CANDIDATEVALIDATOR is optional. Leave it unset when FILEVALIDATOR provides the complete
 // decision. Define it when candidate processing additionally requires the block mapping or changes
 // to the candidate that FILEVALIDATOR cannot perform, such as assigning an output subtype or
@@ -379,6 +385,11 @@
 
 #define MP3_BLOCK_RECOVERY 0
 
+// Shared recovery limits for the registry and the corresponding validators.
+// Raise these deliberately for larger files; candidate memory use can increase.
+#define ISOBMFF_MAXIMUM_SIZE UINT64_C(1073741824)  // MOV/MP4: 1 GiB
+#define ASF_MAXIMUM_SIZE UINT64_C(1073741824)      // ASF/WMV: 1 GiB
+
 ////////////////////////
 // BEGIN .h inclusion //
 ///////////////////////
@@ -389,6 +400,11 @@
 #include "gif.h"
 #include "jpg.h"
 #include "png.h"
+#include "bmp.h"
+#include "tiff.h"
+#if defined(HAVE_SCALPEL_HEIC_DECODER)
+#include "heic.h"
+#endif
 #include "abc.h"
 #include "csv.h"
 #include "elf.h"
@@ -1375,6 +1391,64 @@ SearchSpec INITIAL_SEARCH_SPECS[] = {
       .PRIORITY = PRIORITY_SIGMA,
       .NO_DEFRAG = false
     },
+
+    // BMP images. Uncompressed pixels have no checksum; discontinuous
+    // reconstructions are retained without covering their source blocks.
+    {
+      .FILETYPE = "bmp",
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = 30,
+      .MAXIMUMSIZE = 268435456,
+      .HEADER = "|BM|",
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .FILEVALIDATOR = bmp_file_validate,
+      .CANDIDATEVALIDATOR = bmp_candidate_validate,
+      .REASSEMBLYFUNC = bmp_reassembly,
+      .SERIALIZECARVESTATEFUNC = bmp_serialize_carve_state,
+      .CLONECARVESTATEFUNC = bmp_clone_carve_state,
+      .FREECARVESTATEFUNC = bmp_free_carve_state,
+      .SIZEOFCARVESTATEFUNC = bmp_sizeof_carve_state,
+      .PRIORITY = PRIORITY_PI,
+    },
+
+    // Raw fragmented payloads without sufficient ownership evidence remain
+    // non-covering candidates; metadata and decoding alone are not proof.
+    {
+      .FILETYPE = "tiff",
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = 8,
+      .MAXIMUMSIZE = 268435456,
+      .HEADER = "/II\\x{2a}\\x{00}|MM\\x{00}\\x{2a}|II\\x{2b}\\x{00}|MM\\x{00}\\x{2b}/",
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .FILEVALIDATOR = tiff_file_validate,
+      .CANDIDATEVALIDATOR = tiff_candidate_validate,
+      .REASSEMBLYFUNC = tiff_reassembly,
+      .SERIALIZECARVESTATEFUNC = tiff_serialize_carve_state,
+      .CLONECARVESTATEFUNC = tiff_clone_carve_state,
+      .FREECARVESTATEFUNC = tiff_free_carve_state,
+      .SIZEOFCARVESTATEFUNC = tiff_sizeof_carve_state,
+      .PRIORITY = PRIORITY_PI,
+    },
+
+#if defined(HAVE_SCALPEL_HEIC_DECODER)
+    // HEVC still-image items, including grids, thumbnails and auxiliaries.
+    // Fragment search uses independent coded images after intact metadata.
+    {
+      .FILETYPE = "heic",
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = 24,
+      .MAXIMUMSIZE = 134217728,
+      .HEADERFUNC = heic_header_discovery,
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .FILEVALIDATOR = heic_file_validate,
+      .REASSEMBLYFUNC = heic_reassembly,
+      .SERIALIZECARVESTATEFUNC = heic_serialize_carve_state,
+      .CLONECARVESTATEFUNC = heic_clone_carve_state,
+      .FREECARVESTATEFUNC = heic_free_carve_state,
+      .SIZEOFCARVESTATEFUNC = heic_sizeof_carve_state,
+      .PRIORITY = PRIORITY_PI,
+    },
+#endif
 
     /////////////////////////////////////////////////////////////////
     // this array MUST end with an entry with .FILETYPE set to {0} //

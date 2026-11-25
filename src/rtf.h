@@ -61,6 +61,11 @@
 #define RTF_REASSEMBLY_EMBEDDED_PRESERVED_HYPOTHESIS_LIMIT UINT64_C(80)
 #define RTF_REASSEMBLY_EMBEDDED_HEX_PRIORITY_LIMIT UINT64_C(16)
 #define RTF_REASSEMBLY_INITIAL_SUFFIX_BLOCKS UINT64_C(16)
+#define RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT UINT64_C(65536)
+#define RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT UINT64_C(128)
+#define RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT UINT64_C(1048576)
+#define RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT UINT64_C(8)
+#define RTF_REASSEMBLY_COMPLETED_CONTEXT_LIMIT UINT64_C(16)
 
 typedef enum RtfReassemblyRanking {
   RTF_REASSEMBLY_RANK_LEXICAL = 0,
@@ -100,6 +105,8 @@ typedef struct RtfValidationSummary {
 #define RTF_SEARCH_MAGIC UINT32_C(0x52544631)
 #define RTF_STATE_ENVELOPE_MAGIC UINT32_C(0x52544633)
 #define RTF_REPAIR_ENVELOPE_MAGIC UINT32_C(0x52544634)
+#define RTF_BYTE_ENVELOPE_MAGIC UINT32_C(0x52544635)
+#define RTF_CHILD_ENVELOPE_MAGIC UINT32_C(0x52544636)
 #define RTF_ZIP_REPAIR_VERSION UINT64_C(2)
 #define RTF_ZIP_REPAIR_CONTEXT_LIMIT UINT64_C(4194304)
 #define RTF_ZIP_REPAIR_PACKAGE_LIMIT UINT64_C(1048576)
@@ -943,6 +950,10 @@ typedef struct {
   RtfCompletedCues *completed;
   bool block_scan_exhausted;
   RtfZipRepair *repair;
+  // UINT64_MAX means an older checkpoint did not preserve byte extents.
+  uint64_t complete_bytes;
+  // Latched only at fresh cue admission; pending wrappers need not replay.
+  bool completed_child;
 } RtfCarveState;
 
 static inline int rtf_zip_repair_inspect(const uint8_t *encoded,
@@ -974,7 +985,8 @@ static inline void rtf_search_save(CarveInfo *candidate, RtfCarveState *state);
 static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     CarveInfo **candidate, uint64_t gap_slot, bool *extended,
     uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state,
-    RtfCarveState *repair_owner, BlockVector *original);
+    RtfCarveState *repair_owner, BlockVector *original,
+    bool completed_child);
 static inline bool rtf_reassembly_write_inserted_at_stage(
     ThreadWork *work, CarveInfo **candidate, uint64_t gap_slot,
     bool *extended, bool following_relocated_run,
@@ -1074,6 +1086,60 @@ static inline void rtf_reassembly_retain_choice(
 static inline void rtf_reassembly_append_unique_choice(
     RtfReassemblyChoice *choices, uint64_t *choice_count,
     uint64_t capacity, const RtfReassemblyChoice *choice);
+static inline uint64_t
+rtf_reassembly_write_terminal_context(CarveInfo **candidate, BlockVector *parent,
+    uint64_t gap_slot, const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count,
+    uint64_t capacity, uint64_t *bytes, bool actual_budget, uint64_t *offered,
+    bool structure_proof);
+struct ResidualStats;
+static inline bool rtf_structure_member(const uint8_t *data,
+    const ZipEntry *entry);
+static inline bool rtf_structure_theme_check(const uint8_t *data,
+    uint64_t length, uint64_t inserted_end, uint64_t prefix_end,
+    uint64_t *work, bool verify);
+static inline bool rtf_structure_theme_bounds(const uint8_t *data,
+    uint64_t length, uint64_t inserted_end, uint64_t prefix_end, uint64_t *work);
+static inline bool rtf_structure_theme_verify(const uint8_t *data, uint64_t length);
+static inline uint64_t rtf_structure_font_gap(const uint8_t *data,
+    uint64_t length, uint32_t blocksize, struct ResidualStats *stats,
+    const uint8_t *insert, uint64_t insert_length);
+static inline bool rtf_structure_font_witness(const uint8_t *data,
+    uint64_t length, uint32_t blocksize, uint64_t gap,
+    const uint8_t *insert, uint64_t insert_length);
+
+static inline uint64_t
+rtf_reassembly_write_terminal_continuations(CarveInfo **candidate,
+    BlockVector *parent, uint64_t gap_slot, const int64_t *suffix,
+    uint64_t suffix_count, const RtfReassemblyChoice *choices,
+    uint64_t choice_count, uint64_t capacity);
+static inline uint64_t
+rtf_reassembly_write_adjacent_swap(CarveInfo **candidate, BlockVector *parent,
+    uint64_t gap_slot, uint64_t capacity);
+static inline bool
+rtf_reassembly_completed_local_cue(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t gap, uint64_t *work);
+static inline uint64_t
+rtf_reassembly_write_earlier_local(CarveInfo **candidate, BlockVector *parent,
+    uint64_t gap_slot, uint64_t capacity);
+static inline uint64_t
+rtf_reassembly_write_completed_context_pass(CarveInfo **candidate,
+    BlockVector *parent, uint64_t gap_slot, const int64_t *suffix,
+    uint64_t suffix_count, const RtfReassemblyChoice *choices,
+    uint64_t choice_count, uint64_t capacity, uint64_t *bytes,
+    bool actual_budget, uint64_t *offered);
+static inline uint64_t
+rtf_reassembly_write_completed_context(CarveInfo **candidate, BlockVector *parent,
+    uint64_t gap_slot, const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count);
+static inline bool
+rtf_reassembly_byte_progress(uint64_t partial_blocks, uint64_t complete_bytes,
+    uint64_t blocksize);
+static inline bool
+rtf_completed_tail_group_cue(const uint8_t *data, uint64_t length,
+    uint64_t boundary, const uint8_t *physical, uint64_t physical_length);
+static inline bool
+rtf_byte_state_valid(const RtfCarveState *saved, bool insertion);
 static inline uint64_t rtf_reassembly_bridge_cost(
     const uint8_t *left, uint64_t left_length,
     const uint8_t *middle, uint64_t middle_length,
@@ -3560,6 +3626,1003 @@ static inline bool rtf_reassembly_write_adjacent_hypothesis(
   return true;
 }
 
+// Verify one preflight-bounded ZIP member. A false declared size permits only
+// one detection byte beyond its declared output, before any normal parser call.
+//
+static inline bool rtf_structure_member(const uint8_t *data,
+    const ZipEntry *entry) {
+
+  if (entry->method == ZIP_METHOD_STORED) {
+    return entry->compressed_size == entry->uncompressed_size
+        && zip_crc32(data + entry->data_offset, entry->compressed_size) == entry->crc32;
+  }
+  if (entry->method != ZIP_METHOD_DEFLATE) {
+    return false;
+  }
+  z_stream stream = {0};
+  uint8_t output[4096];
+  uLong crc = crc32(0L, Z_NULL, 0);
+  if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
+    return false;
+  }
+  stream.next_in = (Bytef *)(data + entry->data_offset);
+  stream.avail_in = (uInt)entry->compressed_size;
+  bool valid = false;
+  while (stream.total_out <= entry->uncompressed_size) {
+    const uint64_t remaining = entry->uncompressed_size - stream.total_out;
+    const uInt capacity = remaining < sizeof(output)
+        ? (uInt)remaining + 1 : sizeof(output);
+    stream.next_out = output;
+    stream.avail_out = capacity;
+    const int status = inflate(&stream, Z_NO_FLUSH);
+    const uInt produced = capacity - stream.avail_out;
+    if (stream.total_out > entry->uncompressed_size) {
+      break;
+    }
+    crc = crc32(crc, output, produced);
+    if (status == Z_STREAM_END) {
+      valid = stream.total_out == entry->uncompressed_size
+          && stream.total_in == entry->compressed_size && (uint32_t)crc == entry->crc32;
+      break;
+    }
+    if (status != Z_OK || (produced == 0 && stream.avail_in == 0)) {
+      break;
+    }
+  }
+  inflateEnd(&stream);
+  return valid;
+}
+
+// Preflight one closed theme wholly inside the retained suffix. Reject every
+// other possible deep destination; only a small, single-layout stored/DEFLATE
+// package can enter this optional pass. Verification uses the same immutable
+// bytes after reserving expanded work. This never changes RTF acceptance.
+//
+static inline bool rtf_structure_theme_check(const uint8_t *data,
+    uint64_t length, uint64_t inserted_end, uint64_t prefix_end,
+    uint64_t *work, bool verify) {
+
+  if (!data || !work || length > RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT
+      || inserted_end > prefix_end || prefix_end > length) {
+    return false;
+  }
+  const char *deny[] = {"\\pict", "\\objdata", "\\bin"};
+  uint64_t begin = 0, end = 0, themes = 0;
+  for (uint64_t at = 0; at < length; at++) {
+    if (data[at] != '\\') {
+      continue;
+    }
+    for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
+      const size_t n = strlen(deny[i]);
+      if (n <= length - at && memcmp(data + at, deny[i], n) == 0) {
+        return false;
+      }
+    }
+    if (length - at < 10 || memcmp(data + at, "\\themedata", 10) != 0) {
+      continue;
+    }
+    if (++themes != 1 || at < 3 || at - 3 < inserted_end
+        || memcmp(data + at - 3, "{\\*", 3) != 0) {
+      return false;
+    }
+    begin = at + 10;
+    if (begin == length || (data[begin] != ' ' && data[begin] != '\r'
+        && data[begin] != '\n' && data[begin] != '\t')) {
+      return false;
+    }
+    end = begin;
+    while (end < prefix_end && (rtf_ascii_hex(data[end]) || data[end] == ' '
+        || data[end] == '\r' || data[end] == '\n' || data[end] == '\t')) {
+      end++;
+    }
+    if (end == prefix_end || data[end] != '}') {
+      return false;
+    }
+  }
+  if (themes != 1) {
+    return false;
+  }
+  uint8_t *decoded = NULL;
+  uint64_t size = 0, failure = 0;
+  if (!rtf_decode_hex(data + begin, end - begin, &decoded, &size, &failure)) {
+    return false;
+  }
+  ZipLayout layout = {0};
+  uint64_t endings = 0;
+  for (uint64_t at = 0; at + 4 <= size; at++) {
+    endings += zip_read_le32(decoded + at) == ZIP_EOCD_SIGNATURE;
+  }
+  bool valid = size >= ZIP_EOCD_SIZE
+      && endings == 1
+      && size <= RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT
+      && zip_parse_eocd(decoded, size, size - ZIP_EOCD_SIZE, &layout)
+      && !layout.zip64 && !layout.leading_bytes && !layout.encrypted
+      && layout.entry_count > 0 && layout.entry_count <= 16
+      && layout.archive_size == size
+      && zip_parse_central_directory(decoded, size, &layout, &failure)
+      && layout.central_offset == layout.observed_central_offset;
+  uint64_t expanded = 0, previous = 0;
+  for (uint64_t i = 0; valid && i < layout.entry_count; i++) {
+    ZipEntry *entry = &layout.entries[i];
+    uint64_t start = 0;
+    valid = !entry->encrypted && !entry->zip64_sizes
+        && !(entry->flags & ~UINT16_C(0x0806))
+        && (entry->method == ZIP_METHOD_STORED || entry->method == ZIP_METHOD_DEFLATE)
+        && entry->uncompressed_size <= RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT - expanded
+        && entry->local_offset == previous
+        && rtf_zip_repair_local(decoded, layout.central_offset, previous, entry, &start)
+        && zip_range_available(layout.central_offset, start, entry->compressed_size);
+    if (valid) {
+      expanded += entry->uncompressed_size;
+      previous = start + entry->compressed_size;
+      if (verify) {
+        entry->data_offset = start;
+        valid = rtf_structure_member(decoded, entry);
+      }
+    }
+  }
+  valid = valid && previous == layout.central_offset;
+  if (valid) {
+    // Reserve input and four expanded passes before decoding. The strict
+    // proof plus at most three normal parses fit; each malformed member gets
+    // at most one additional detection byte.
+    *work = length + 4 * expanded + layout.entry_count;
+  }
+  zip_layout_clear(&layout);
+  free(decoded);
+  return valid;
+}
+
+// Calculate the proof-work reservation without entering a decompressor.
+//
+static inline bool rtf_structure_theme_bounds(const uint8_t *data,
+    uint64_t length, uint64_t inserted_end, uint64_t prefix_end, uint64_t *work) {
+
+  return rtf_structure_theme_check(data, length, inserted_end, prefix_end, work, false);
+}
+// Verify the preflighted package with bounded actual output and member CRCs.
+//
+static inline bool rtf_structure_theme_verify(const uint8_t *data, uint64_t length) {
+
+  uint64_t work = 0;
+  return rtf_structure_theme_check(data, length, 0, length, &work, true);
+}
+
+// Give the first saved partial choices one block of adjacent context without
+// replacing the selected child. This optional pass spends only leftover output
+// capacity, with independent input-byte/block limits before the PARTIAL barrier.
+// Complete interpretations remain PROMISING because syntax is not provenance.
+//
+static inline uint64_t rtf_reassembly_write_terminal_context(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count,
+    uint64_t capacity, uint64_t *bytes, bool actual_budget,
+    uint64_t *offered, bool structure_proof) {
+
+  if (!candidate || !*candidate || !parent || !suffix || !choices || !bytes
+      || *bytes > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT
+      || !scalpel_state.write_promising || scalpel_state.blocksize == 0
+      || gap_slot == 0 || suffix_count == 0 || capacity == 0
+      || gap_slot > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - 3
+      || suffix_count > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - gap_slot - 2) {
+    return 0;
+  }
+  const uint64_t blocksize = scalpel_state.blocksize;
+  const uint64_t blocks = gap_slot + 1 + suffix_count;
+  if (blocksize > RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT / (blocks + 1)
+      || gap_slot > blockvector_get_num_blocks(parent)
+      || gap_slot * blocksize > blockvector_get_data_length(parent)) {
+    return 0;
+  }
+  const uint64_t length = blocks * blocksize;
+  const uint64_t maximum =
+      scalpel_state.search_specs[(*candidate)->needleidx].MAXIMUMSIZE;
+  const uint64_t minimum =
+      scalpel_state.search_specs[(*candidate)->needleidx].MINIMUMSIZE;
+  if (length >= maximum) {
+    return 0;
+  }
+  const int64_t apparent_blocks = filemirror_apparent_blocks(
+      scalpel_state.filemirror);
+  if (suffix[suffix_count - 1] < 0
+      || suffix[suffix_count - 1] >= apparent_blocks) {
+    return 0;
+  }
+  const int64_t last_actual = filemirror_actual_blocknumber(
+      scalpel_state.filemirror, suffix[suffix_count - 1]);
+  const uint64_t actual_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), blocksize);
+  if (last_actual < 0 || last_actual == INT64_MAX
+      || (uint64_t)(last_actual + 1) >= actual_blocks) {
+    return 0;
+  }
+  int64_t mapping[RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT];
+  for (uint64_t slot = 0; slot < gap_slot; slot++) {
+    mapping[slot] = blockvector_get_apparent_blocknumber(parent, slot);
+  }
+  for (uint64_t slot = 0; slot < suffix_count; slot++) {
+    mapping[gap_slot + 1 + slot] = suffix[slot];
+  }
+  mapping[blocks] = filemirror_apparent_blocknumber(
+      scalpel_state.filemirror, last_actual + 1);
+  uint8_t *data = malloc((size_t)(length + blocksize));
+  check_memory_allocation(data, __LINE__, __FILE__, "RTF terminal context");
+  uint64_t written = 0;
+  if (capacity > RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT) {
+    capacity = RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT;
+  }
+  if (choice_count > RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT) {
+    choice_count = RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT;
+  }
+  for (uint64_t index = 0; index < choice_count && written < capacity; index++) {
+    if (choices[index].terminal_only) {
+      continue;
+    }
+    // Preserve the incumbent reservation policy; supplemental trials charge
+    // actual parser calls. The optional meter records work for the shared cap.
+    const uint64_t charge = actual_budget ? length
+        : length + 2 * (length + blocksize);
+    if (charge > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *bytes) {
+      break;
+    }
+    if (!actual_budget) {
+      *bytes += charge;
+    }
+    mapping[gap_slot] = choices[index].apparent;
+    uint64_t extension = blocksize;
+    bool available = true;
+    for (uint64_t slot = 0; available && slot <= blocks; slot++) {
+      const int64_t apparent = mapping[slot];
+      const int64_t actual = apparent < 0 || apparent >= apparent_blocks
+          ? -1 : filemirror_actual_blocknumber(
+          scalpel_state.filemirror, apparent);
+      if (actual < 0 || (uint64_t)actual >= actual_blocks
+          || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual)
+                 != apparent
+          || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+        available = false;
+        break;
+      }
+      for (uint64_t previous = 0; previous < slot; previous++) {
+        if (mapping[previous] == apparent) {
+          available = false;
+          break;
+        }
+      }
+      uint64_t source_length = 0;
+      const uint8_t *source = available ? (const uint8_t *)
+          filemirror_actual_block_data_pointer(scalpel_state.filemirror,
+                                               actual, &source_length) : NULL;
+      if (!source || source_length == 0
+          || (slot < blocks && source_length != blocksize)
+          || ((slot == gap_slot || slot == blocks) && source_length >= 5
+              && memcmp(source, "{\\rtf", 5) == 0)) {
+        available = false;
+        break;
+      }
+      uint64_t count = blocksize;
+      if (slot == blocks) {
+        if (extension > source_length) {
+          extension = source_length;
+        }
+        if (extension > maximum - length) {
+          extension = maximum - length;
+        }
+        count = extension;
+      }
+      memcpy(data + slot * blocksize, source, (size_t)count);
+    }
+    if (!available) {
+      continue;
+    }
+    if (structure_proof) {
+      const uint8_t *parent_data = (const uint8_t *)blockvector_get_data_pointer(parent);
+      uint64_t proof_work = 0;
+      if (!rtf_structure_font_witness(parent_data, blockvector_get_data_length(parent),
+              scalpel_state.blocksize, gap_slot, data + gap_slot * blocksize, blocksize)
+          || !rtf_structure_theme_bounds(data, length + extension,
+              (gap_slot + 1) * blocksize, length, &proof_work)
+          || proof_work > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *bytes) {
+        continue;
+      }
+      *bytes += proof_work;
+      if (!rtf_structure_theme_verify(data, length + extension)
+          || length > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *bytes) {
+        continue;
+      }
+    }
+    else {
+      // Input-byte limits alone do not bound embedded image/archive decoding.
+      // Conservatively leave any possible deep destination to the existing search;
+      // even a literal/escaped occurrence may opt out of this optional shortcut.
+      bool deep = false;
+      const char *destinations[] = {"\\pict", "\\objdata", "\\themedata"};
+      for (uint64_t offset = 0; !deep && offset < length + extension; offset++) {
+        if (data[offset] != '\\') {
+          continue;
+        }
+        for (uint64_t word = 0;
+             word < sizeof(destinations) / sizeof(destinations[0]); word++) {
+          const size_t size = strlen(destinations[word]);
+          if (size <= length + extension - offset
+              && memcmp(data + offset, destinations[word], size) == 0) {
+            deep = true;
+            break;
+          }
+        }
+      }
+      if (deep) {
+        continue;
+      }
+    }
+    bool validates = false;
+    bool promising = false;
+    uint64_t validates_to = 0;
+    if (actual_budget) {
+      *bytes += length;
+    }
+    if (offered) {
+      *offered += length;
+    }
+    rtf_file_validate((char *)data, length, &validates, &validates_to,
+                      &promising, (*candidate)->needleidx,
+                      scalpel_state.blocksize, (*candidate)->carvehashkey);
+    if (validates || !promising || validates_to != length - 1) {
+      continue;
+    }
+    validates = false;
+    promising = false;
+    validates_to = 0;
+    if (actual_budget) {
+      if (length + extension > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *bytes) {
+        break;
+      }
+      *bytes += length + extension;
+    }
+    if (offered) {
+      *offered += length + extension;
+    }
+    rtf_file_validate((char *)data, length + extension, &validates, &validates_to,
+                      &promising, (*candidate)->needleidx,
+                      scalpel_state.blocksize, (*candidate)->carvehashkey);
+    if (!validates || validates_to < length
+        || validates_to >= length + extension || validates_to + 1 < minimum) {
+      continue;
+    }
+    const uint64_t complete_length = validates_to + 1;
+    bool shorter = false;
+    if (data[complete_length - 1] == 0 && complete_length > minimum
+        && written + 1 < capacity
+        && (!actual_budget || complete_length - 1
+                <= RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *bytes)) {
+      validates = false;
+      promising = false;
+      validates_to = 0;
+      if (actual_budget) {
+        *bytes += complete_length - 1;
+      }
+      if (offered) {
+        *offered += complete_length - 1;
+      }
+      rtf_file_validate((char *)data, complete_length - 1,
+                        &validates, &validates_to, &promising,
+                        (*candidate)->needleidx, scalpel_state.blocksize,
+                        (*candidate)->carvehashkey);
+      shorter = validates && validates_to == complete_length - 2;
+    }
+    BlockVector *hypothesis = NULL;
+    init_blockvector(scalpel_state.filemirror, &hypothesis, blocks + 1, false);
+    for (uint64_t slot = 0; slot <= blocks; slot++) {
+      blockvector_set_apparent_blocknumber(hypothesis, slot, mapping[slot]);
+    }
+    blockvector_set_data_length(hypothesis, complete_length);
+    inflate_blockvector(hypothesis);
+    const uint8_t *materialized = (const uint8_t *)
+        blockvector_get_data_pointer(hypothesis);
+    if (!materialized || blockvector_get_data_length(hypothesis) != complete_length
+        || memcmp(materialized, data, (size_t)complete_length) != 0) {
+      free_blockvector(&hypothesis);
+      continue;
+    }
+    const CarveInfoFlavor saved_flavor = (*candidate)->flavor;
+    const uint64_t saved_validates_to = (*candidate)->best_validates_to;
+    (*candidate)->b = hypothesis;
+    (*candidate)->flavor = PROMISING;
+    if (shorter) {
+      blockvector_set_data_length(hypothesis, complete_length - 1);
+      (*candidate)->best_validates_to = complete_length - 2;
+      write_candidate(candidate, true);
+      written++;
+    }
+    blockvector_set_data_length(hypothesis, complete_length);
+    (*candidate)->best_validates_to = complete_length - 1;
+    write_candidate(candidate, true);
+    written++;
+    (*candidate)->b = parent;
+    (*candidate)->flavor = saved_flavor;
+    (*candidate)->best_validates_to = saved_validates_to;
+    free_blockvector(&hypothesis);
+  }
+  free(data);
+  return written;
+}
+
+static inline uint64_t rtf_reassembly_write_terminal_continuations(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count,
+    uint64_t capacity) {
+
+  uint64_t reserved = 0, offered = 0;
+  const uint64_t limit = capacity < RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT
+      ? capacity : RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT;
+  const uint64_t written = rtf_reassembly_write_terminal_context(candidate, parent, gap_slot,
+      suffix, suffix_count, choices, choice_count, limit, &reserved, false, &offered, false);
+  return written + rtf_reassembly_write_terminal_context(candidate, parent, gap_slot,
+      suffix, suffix_count, choices, choice_count, limit - written, &offered, true, NULL, true);
+}
+
+// After contiguous extension stalls, two adjacent physical blocks can belong
+// in the opposite order. Offer this one bounded permutation without replacing
+// the old path or treating syntax as provenance.
+static inline uint64_t rtf_reassembly_write_adjacent_swap(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    uint64_t capacity) {
+  const uint64_t blocksize = scalpel_state.blocksize;
+  if (!candidate || !*candidate || !parent || capacity == 0
+      || !scalpel_state.write_promising || blocksize == 0 || gap_slot == 0
+      || gap_slot > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - 2
+      || gap_slot != blockvector_get_num_blocks(parent)
+      || blocksize > RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT / (gap_slot + 2)) {
+    return 0;
+  }
+  const uint64_t prefix_length = gap_slot * blocksize;
+  const uint64_t length = (gap_slot + 2) * blocksize;
+  const uint64_t maximum = scalpel_state.search_specs[
+      (*candidate)->needleidx].MAXIMUMSIZE;
+  const uint8_t *prefix = (const uint8_t *)blockvector_get_data_pointer(parent);
+  const int64_t left = blockvector_get_actual_blocknumber(parent, gap_slot - 1);
+  const uint64_t actual_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), blocksize);
+  const int64_t apparent_blocks = filemirror_apparent_blocks(
+      scalpel_state.filemirror);
+  if (!prefix || blockvector_get_data_length(parent) != prefix_length
+      || length > maximum || left < 0 || left > INT64_MAX - 2
+      || (uint64_t)left + 2 >= actual_blocks || apparent_blocks <= 0) {
+    return 0;
+  }
+  uint8_t *data = (uint8_t *)malloc((size_t)(length + blocksize));
+  check_memory_allocation(data, __LINE__, __FILE__, "RTF adjacent swap");
+  memcpy(data, prefix, (size_t)prefix_length);
+  int64_t apparent[2];
+  for (unsigned i = 0; i < 2; i++) {
+    const int64_t actual = left + 2 - i;
+    uint64_t available = 0;
+    apparent[i] = filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, actual);
+    if (apparent[i] < 0 || apparent[i] >= apparent_blocks
+        || filemirror_actual_blocknumber(
+               scalpel_state.filemirror, apparent[i]) != actual
+        || (i != 0 && apparent[i] == apparent[0])
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || apparent_block_in_blockvector(parent, apparent[i])) {
+      free(data);
+      return 0;
+    }
+    const uint8_t *source = (const uint8_t *)filemirror_actual_block_data_pointer(
+        scalpel_state.filemirror, actual, &available);
+    if (!source || available != blocksize
+        || (blocksize >= 5 && memcmp(source, "{\\rtf", 5) == 0)) {
+      free(data);
+      return 0;
+    }
+    memcpy(data + prefix_length + i * blocksize, source, (size_t)blocksize);
+  }
+  // Keep optional trials out of embedded decoders, including ambiguous syntax.
+  const char *destinations[] = {"\\pict", "\\objdata", "\\themedata", "\\bin"};
+  for (unsigned order = 0; order < 2; order++) {
+    // First exclude an already complete physical-order interpretation. The
+    // extra block is scratch space; both parser inputs remain at most 64 KiB.
+    if (order == 0) {
+      memcpy(data + length, data + prefix_length, (size_t)blocksize);
+      memcpy(data + prefix_length, data + prefix_length + blocksize,
+             (size_t)blocksize);
+      memcpy(data + prefix_length + blocksize, data + length,
+             (size_t)blocksize);
+    }
+    for (uint64_t at = 0; at < length; at++) {
+      if (data[at] != '\\') {
+        continue;
+      }
+      for (size_t i = 0; i < sizeof(destinations) / sizeof(destinations[0]); i++) {
+        const size_t size = strlen(destinations[i]);
+        if (size <= length - at && memcmp(data + at, destinations[i], size) == 0) {
+          free(data);
+          return 0;
+        }
+      }
+    }
+    if (order == 0) {
+      bool direct_valid = false, direct_promising = false;
+      uint64_t direct_to = 0;
+      rtf_file_validate((char *)data, length, &direct_valid, &direct_to,
+          &direct_promising, (*candidate)->needleidx, scalpel_state.blocksize,
+          (*candidate)->carvehashkey);
+      if (direct_valid) {
+        free(data);
+        return 0;
+      }
+      memcpy(data + length, data + prefix_length, (size_t)blocksize);
+      memcpy(data + prefix_length, data + prefix_length + blocksize,
+             (size_t)blocksize);
+      memcpy(data + prefix_length + blocksize, data + length,
+             (size_t)blocksize);
+    }
+  }
+  bool valid = false, promising = false;
+  uint64_t to = 0;
+  rtf_file_validate((char *)data, prefix_length + blocksize, &valid, &to,
+      &promising, (*candidate)->needleidx, scalpel_state.blocksize,
+      (*candidate)->carvehashkey);
+  if (valid || !promising || to + 1 != prefix_length + blocksize) {
+    free(data);
+    return 0;
+  }
+  rtf_file_validate((char *)data, length, &valid, &to, &promising,
+      (*candidate)->needleidx, scalpel_state.blocksize,
+      (*candidate)->carvehashkey);
+  if (!valid || to < prefix_length + blocksize || to >= length) {
+    free(data);
+    return 0;
+  }
+  const uint64_t complete_length = to + 1;
+  const uint64_t minimum = scalpel_state.search_specs[
+      (*candidate)->needleidx].MINIMUMSIZE;
+  if (complete_length < minimum) {
+    free(data);
+    return 0;
+  }
+  bool shorter = false;
+  if (capacity > 1 && complete_length > minimum && data[complete_length - 1] == 0) {
+    rtf_file_validate((char *)data, complete_length - 1, &valid, &to, &promising,
+        (*candidate)->needleidx, scalpel_state.blocksize,
+        (*candidate)->carvehashkey);
+    shorter = valid && to + 1 == complete_length - 1;
+  }
+  BlockVector *hypothesis = NULL;
+  init_blockvector(scalpel_state.filemirror, &hypothesis, gap_slot + 2, false);
+  for (uint64_t slot = 0; slot < gap_slot; slot++) {
+    blockvector_set_apparent_blocknumber(hypothesis, slot,
+        blockvector_get_apparent_blocknumber(parent, slot));
+  }
+  for (unsigned i = 0; i < 2; i++) {
+    blockvector_set_apparent_blocknumber(hypothesis, gap_slot + i, apparent[i]);
+  }
+  blockvector_set_data_length(hypothesis, complete_length);
+  inflate_blockvector(hypothesis);
+  const uint8_t *materialized = (const uint8_t *)
+      blockvector_get_data_pointer(hypothesis);
+  if (!materialized || blockvector_get_data_length(hypothesis) != complete_length
+      || memcmp(materialized, data, (size_t)complete_length) != 0) {
+    free_blockvector(&hypothesis);
+    free(data);
+    return 0;
+  }
+  const CarveInfoFlavor flavor = (*candidate)->flavor;
+  const uint64_t best = (*candidate)->best_validates_to;
+  (*candidate)->b = hypothesis;
+  (*candidate)->flavor = PROMISING;
+  uint64_t written = 0;
+  if (shorter) {
+    blockvector_set_data_length(hypothesis, complete_length - 1);
+    (*candidate)->best_validates_to = complete_length - 2;
+    write_candidate(candidate, true);
+    written++;
+  }
+  blockvector_set_data_length(hypothesis, complete_length);
+  (*candidate)->best_validates_to = complete_length - 1;
+  write_candidate(candidate, true);
+  written++;
+  (*candidate)->b = parent;
+  (*candidate)->flavor = flavor;
+  (*candidate)->best_validates_to = best;
+  free_blockvector(&hypothesis);
+  free(data);
+  return written;
+}
+
+// A locally displaced block may belong before an earlier accepted boundary,
+// not just at the parser's eventual stall. Keep the old path and cap both the
+// parser bytes and alternative publications; grammar alone is not provenance.
+static inline uint64_t rtf_reassembly_write_earlier_local(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    uint64_t capacity) {
+  const uint64_t bs = scalpel_state.blocksize;
+  if (!candidate || !*candidate || !parent || !scalpel_state.write_promising
+      || capacity == 0 || bs == 0 || gap_slot < 2
+      || gap_slot > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - 2
+      || gap_slot != blockvector_get_num_blocks(parent)
+      || bs > RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT / (gap_slot + 2)) {
+    return 0;
+  }
+  const uint64_t length = (gap_slot + 2) * bs;
+  const uint64_t prefix_length = gap_slot * bs;
+  const uint64_t window = length - bs;
+  const uint64_t minimum = scalpel_state.search_specs[
+      (*candidate)->needleidx].MINIMUMSIZE;
+  const uint64_t maximum = scalpel_state.search_specs[
+      (*candidate)->needleidx].MAXIMUMSIZE;
+  const uint64_t actual_count = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), bs);
+  const int64_t apparent_count = filemirror_apparent_blocks(
+      scalpel_state.filemirror);
+  const uint8_t *prefix = (const uint8_t *)blockvector_get_data_pointer(parent);
+  const int64_t last = blockvector_get_actual_blocknumber(parent, gap_slot - 1);
+  if (!prefix || blockvector_get_data_length(parent) != prefix_length
+      || length > maximum || last < 0 || last > INT64_MAX - 2
+      || (uint64_t)last + 2 >= actual_count || apparent_count <= 0) {
+    return 0;
+  }
+  int64_t mapping[RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT];
+  for (uint64_t slot = 0; slot < gap_slot; slot++) {
+    mapping[slot] = blockvector_get_apparent_blocknumber(parent, slot);
+    if (mapping[slot] < 0 || mapping[slot] >= apparent_count) {
+      return 0;
+    }
+    const int64_t actual = blockvector_get_actual_blocknumber(parent, slot);
+    if (actual < 0 || (uint64_t)actual >= actual_count
+        || filemirror_apparent_blocknumber(scalpel_state.filemirror, actual)
+               != mapping[slot]
+        || filemirror_actual_blocknumber(scalpel_state.filemirror,
+                                         mapping[slot]) != actual
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)) {
+      return 0;
+    }
+    for (uint64_t prior = 0; prior < slot; prior++) {
+      if (mapping[prior] == mapping[slot]) {
+        return 0;
+      }
+    }
+  }
+  uint8_t *data = (uint8_t *)malloc((size_t)(2 * length));
+  check_memory_allocation(data, __LINE__, __FILE__, "RTF earlier local trial");
+  uint8_t *trial = data + length;
+  memcpy(data, prefix, (size_t)prefix_length);
+  for (unsigned i = 0; i < 2; i++) {
+    const int64_t actual = last + 1 + i;
+    const int64_t apparent = filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, actual);
+    if (apparent < 0 || apparent >= apparent_count
+        || filemirror_actual_blocknumber(scalpel_state.filemirror, apparent) != actual
+        || filemirror_actual_block_covered(scalpel_state.filemirror, actual)
+        || apparent_block_in_blockvector(parent, apparent)
+        || (i && apparent == mapping[gap_slot])) {
+      free(data);
+      return 0;
+    }
+    uint64_t available = 0;
+    const uint8_t *source = (const uint8_t *)filemirror_actual_block_data_pointer(
+        scalpel_state.filemirror, actual, &available);
+    if (!source || available != bs || (bs >= 5 && memcmp(source, "{\\rtf", 5) == 0)) {
+      free(data);
+      return 0;
+    }
+    mapping[gap_slot + i] = apparent;
+    memcpy(data + prefix_length + i * bs, source, (size_t)bs);
+  }
+  const char *deep[] = {"\\pict", "\\objdata", "\\themedata", "\\bin"};
+  for (uint64_t at = 0; at < length; at++) {
+    if (data[at] != '\\') {
+      continue;
+    }
+    for (size_t i = 0; i < sizeof(deep) / sizeof(deep[0]); i++) {
+      const size_t n = strlen(deep[i]);
+      if (n <= length - at && memcmp(data + at, deep[i], n) == 0) {
+        free(data);
+        return 0;
+      }
+    }
+  }
+  bool valid = false, promising = false;
+  uint64_t to = 0;
+  uint64_t bytes = length;
+  rtf_file_validate((char *)data, length, &valid, &to, &promising,
+      (*candidate)->needleidx, scalpel_state.blocksize, (*candidate)->carvehashkey);
+  const bool completed_context = valid;
+  const uint64_t extent = valid && to < length ? to + 1 : 0;
+  if (completed_context) {
+    // The owned window may contain post-root bytes. Query only the parsed
+    // root, ending inside the first adjacent block, never that trailing data.
+    if (extent <= prefix_length || extent > window) {
+      free(data);
+      return 0;
+    }
+    // Initial copy and validation are each bounded by the checked 64 KiB
+    // window. Include both in the new branch's shared work allowance.
+    bytes += length;
+  }
+  // Rank seams by the change in lexical fit, without using fixture identities.
+  uint64_t seams[RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT];
+  int64_t costs[RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT];
+  uint64_t count = 0;
+  for (uint64_t gap = 1; gap < gap_slot; gap++) {
+    const uint64_t boundary = gap * bs;
+    if (completed_context) {
+      // Defer each optional query until its trial. Later queries must not
+      // consume the shared allowance before an earlier accepted seam runs.
+      seams[count++] = gap;
+      continue;
+    }
+    // New optional seams keep their natural order. The original incomplete
+    // path retains its lexical ranking and publication order unchanged.
+    int64_t cost = 0;
+    if (!completed_context) {
+      const uint64_t bridge = rtf_reassembly_bridge_cost(data, boundary,
+          data + window, bs, data + boundary, window - boundary);
+      const uint64_t prior = rtf_reassembly_prefix_cost(data, boundary,
+          data + boundary, window - boundary);
+      cost = (int64_t)bridge - (int64_t)prior;
+    }
+    uint64_t at = count;
+    while (at && costs[at - 1] > cost) {
+      costs[at] = costs[at - 1];
+      seams[at] = seams[at - 1];
+      at--;
+    }
+    costs[at] = cost;
+    seams[at] = gap;
+    count++;
+  }
+  // Keep every earlier seam first. A completed root can also have a
+  // displaced block immediately before its first adjacent closing block.
+  if (completed_context) {
+    seams[count++] = gap_slot;
+  }
+  if (capacity > RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT) {
+    capacity = RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT;
+  }
+  uint64_t written = 0;
+  for (uint64_t choice = 0; choice < count && written < capacity; choice++) {
+    const uint64_t gap = seams[choice];
+    if (completed_context && !rtf_reassembly_completed_local_cue(
+            data, length, extent, (uint32_t)bs, gap, &bytes)) {
+      continue;
+    }
+    if (length > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - bytes) {
+      break;
+    }
+    if (completed_context) {
+      // Reserve the permutation copy before touching its destination.
+      bytes += length;
+    }
+    const uint64_t boundary = gap * bs;
+    memcpy(trial, data, (size_t)boundary);
+    memcpy(trial + boundary, data + window, (size_t)bs);
+    memcpy(trial + boundary + bs, data + boundary, (size_t)(window - boundary));
+    bool skip = false;
+    for (uint64_t at = 0; at < length && !skip; at++) {
+      if (completed_context) {
+        if (bytes == RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT) {
+          skip = true;
+          break;
+        }
+        bytes++;
+      }
+      if (trial[at] != '\\') {
+        continue;
+      }
+      for (size_t i = 0; i < sizeof(deep) / sizeof(deep[0]); i++) {
+        const size_t n = strlen(deep[i]);
+        if (completed_context && n <= length - at) {
+          if (n > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - bytes) {
+            skip = true;
+            break;
+          }
+          bytes += n;
+        }
+        if (n <= length - at && memcmp(trial + at, deep[i], n) == 0) {
+          skip = true;
+          break;
+        }
+      }
+    }
+    if (skip) {
+      continue;
+    }
+    if (completed_context
+        && length > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - bytes) {
+      break;
+    }
+    bytes += length;
+    rtf_file_validate((char *)trial, length, &valid, &to, &promising,
+        (*candidate)->needleidx, scalpel_state.blocksize, (*candidate)->carvehashkey);
+    if (!valid || to < window || to >= length || to + 1 < minimum) {
+      continue;
+    }
+    const uint64_t complete_length = to + 1;
+    bool shorter = false;
+    if (capacity - written > 1 && complete_length > minimum
+        && trial[complete_length - 1] == 0
+        && complete_length - 1 <= RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - bytes) {
+      bytes += complete_length - 1;
+      rtf_file_validate((char *)trial, complete_length - 1, &valid, &to, &promising,
+          (*candidate)->needleidx, scalpel_state.blocksize, (*candidate)->carvehashkey);
+      shorter = valid && to + 1 == complete_length - 1;
+    }
+    if (completed_context) {
+      // Inflate may copy full mapped blocks; the final proof compares only
+      // the parsed output. Reserve both before allocating or materializing.
+      if (length + complete_length > RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - bytes) {
+        break;
+      }
+      bytes += length + complete_length;
+    }
+    BlockVector *hypothesis = NULL;
+    init_blockvector(scalpel_state.filemirror, &hypothesis, gap_slot + 2, false);
+    for (uint64_t slot = 0; slot < gap_slot + 2; slot++) {
+      const uint64_t from = slot < gap ? slot : slot == gap ? gap_slot + 1 : slot - 1;
+      blockvector_set_apparent_blocknumber(hypothesis, slot, mapping[from]);
+    }
+    blockvector_set_data_length(hypothesis, complete_length);
+    inflate_blockvector(hypothesis);
+    const uint8_t *materialized = (const uint8_t *)blockvector_get_data_pointer(hypothesis);
+    if (!materialized || blockvector_get_data_length(hypothesis) != complete_length
+        || memcmp(materialized, trial, (size_t)complete_length) != 0) {
+      free_blockvector(&hypothesis);
+      continue;
+    }
+    const CarveInfoFlavor flavor = (*candidate)->flavor;
+    const uint64_t best = (*candidate)->best_validates_to;
+    (*candidate)->b = hypothesis;
+    (*candidate)->flavor = PROMISING;
+    if (shorter) {
+      blockvector_set_data_length(hypothesis, complete_length - 1);
+      (*candidate)->best_validates_to = complete_length - 2;
+      write_candidate(candidate, true);
+      written++;
+    }
+    blockvector_set_data_length(hypothesis, complete_length);
+    (*candidate)->best_validates_to = complete_length - 1;
+    write_candidate(candidate, true);
+    written++;
+    (*candidate)->b = parent;
+    (*candidate)->flavor = flavor;
+    (*candidate)->best_validates_to = best;
+    free_blockvector(&hypothesis);
+  }
+  free(data);
+  return written;
+}
+
+// A repaired interpretation can consume the old apparent end without closing
+// its outer group. Retain bounded adjacent completions as alternatives, without
+// displacing the old outputs or creating another recursive child search.
+//
+static inline uint64_t rtf_reassembly_write_completed_context_pass(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count,
+    uint64_t capacity, uint64_t *bytes, bool actual_budget,
+    uint64_t *offered) {
+
+  if (!candidate || !*candidate || !parent || !suffix || !choices
+      || !scalpel_state.write_promising || scalpel_state.blocksize == 0
+      || !bytes || capacity == 0
+      || gap_slot == 0 || suffix_count == 0 || choice_count == 0
+      || choice_count > RTF_REASSEMBLY_EMBEDDED_HYPOTHESIS_LIMIT * 6
+      || gap_slot > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - 3
+      || suffix_count > RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT - gap_slot - 2) {
+    return 0;
+  }
+  if (scalpel_state.blocksize > RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT
+                                  / (gap_slot + suffix_count + 2)
+      || gap_slot > blockvector_get_num_blocks(parent)
+      || gap_slot * (uint64_t)scalpel_state.blocksize
+             > blockvector_get_data_length(parent)) {
+    return 0;
+  }
+  int64_t context[RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT];
+  memcpy(context, suffix, (size_t)suffix_count * sizeof(*suffix));
+  uint64_t written = 0;
+  if (capacity > RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT) {
+    capacity = RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT;
+  }
+  const int64_t apparent_blocks = filemirror_apparent_blocks(
+      scalpel_state.filemirror);
+  const uint64_t actual_blocks = CEILDIV(
+      filemirror_filesize(scalpel_state.filemirror), scalpel_state.blocksize);
+  for (uint64_t depth = 0; depth < RTF_REASSEMBLY_COMPLETED_CONTEXT_LIMIT
+       && written < capacity
+       && *bytes < RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT; depth++) {
+    written += rtf_reassembly_write_terminal_context(candidate, parent, gap_slot,
+        context, suffix_count, choices, choice_count,
+        capacity - written, bytes, actual_budget, offered, false);
+    if (gap_slot + 2 + suffix_count >= RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT
+        || context[suffix_count - 1] < 0
+        || context[suffix_count - 1] >= apparent_blocks) {
+      break;
+    }
+    const int64_t last_actual = filemirror_actual_blocknumber(
+        scalpel_state.filemirror, context[suffix_count - 1]);
+    if (last_actual < 0 || last_actual == INT64_MAX
+        || (uint64_t)(last_actual + 1) >= actual_blocks) {
+      break;
+    }
+    const int64_t next = filemirror_apparent_blocknumber(
+        scalpel_state.filemirror, last_actual + 1);
+    if (next < 0 || next >= apparent_blocks
+        || filemirror_actual_blocknumber(scalpel_state.filemirror, next)
+               != last_actual + 1
+        || filemirror_actual_block_covered(scalpel_state.filemirror,
+                                          last_actual + 1)) {
+      break;
+    }
+    uint64_t length = 0;
+    const uint8_t *data = (const uint8_t *)filemirror_actual_block_data_pointer(
+        scalpel_state.filemirror, last_actual + 1, &length);
+    if (!data || length != scalpel_state.blocksize
+        || (length >= 5 && memcmp(data, "{\\rtf", 5) == 0)) {
+      break;
+    }
+    bool duplicate = false;
+    for (uint64_t slot = 0; slot < gap_slot; slot++) {
+      if (blockvector_get_apparent_blocknumber(parent, slot) == next) {
+        duplicate = true;
+        break;
+      }
+    }
+    for (uint64_t slot = 0; !duplicate && slot < suffix_count; slot++) {
+      if (context[slot] == next) {
+        duplicate = true;
+      }
+    }
+    if (duplicate) {
+      break;
+    }
+    context[suffix_count++] = next;
+  }
+  return written;
+}
+
+// Preserve the incumbent pass before trying choices excluded by terminal-only
+// entries. Supplemental work shares the original actual-input and output caps.
+static inline uint64_t rtf_reassembly_write_completed_context(
+    CarveInfo **candidate, BlockVector *parent, uint64_t gap_slot,
+    const int64_t *suffix, uint64_t suffix_count,
+    const RtfReassemblyChoice *choices, uint64_t choice_count) {
+
+  if (!candidate || !*candidate || !parent || !suffix || !choices
+      || !scalpel_state.write_promising || choice_count == 0
+      || choice_count > RTF_REASSEMBLY_EMBEDDED_HYPOTHESIS_LIMIT * 6) {
+    return 0;
+  }
+  uint64_t reserved = 0;
+  uint64_t offered = 0;
+  uint64_t written = rtf_reassembly_write_completed_context_pass(
+      candidate, parent, gap_slot, suffix, suffix_count, choices, choice_count,
+      RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT, &reserved, false, &offered);
+  if (written >= RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT
+      || offered >= RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT) {
+    return written;
+  }
+  RtfReassemblyChoice extra[RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT];
+  uint64_t eligible = 0;
+  uint64_t count = 0;
+  for (uint64_t i = 0; i < choice_count
+       && eligible < RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT; i++) {
+    if (!choices[i].terminal_only) {
+      eligible++;
+      if (i >= RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT) {
+        extra[count++] = choices[i];
+      }
+    }
+  }
+  return written + rtf_reassembly_write_completed_context_pass(
+      candidate, parent, gap_slot, suffix, suffix_count, extra, count,
+      RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT - written, &offered, true, NULL);
+}
+
 // Test one parser-located physical gap after an inserted block. A complete RTF
 // proves the reconstructed bytes are structurally valid, but not that the block
 // mapping is unique, so successful hypotheses remain PROMISING.
@@ -3733,7 +4796,7 @@ static inline bool rtf_reassembly_write_inserted_at_stage(
     check_memory_allocation(state->insertion, __LINE__, __FILE__, "RTF insertion progress");
   }
   const bool yielded = rtf_reassembly_insert_search(
-      work, candidate, gap_slot, extended, uuidp, uuidc, state, NULL, NULL);
+      work, candidate, gap_slot, extended, uuidp, uuidc, state, NULL, NULL, false);
   if (!yielded && *candidate && state->progress.phase != RTF_SEARCH_NONE) {
     RtfCarveState cleared = {.progress.magic = RTF_SEARCH_MAGIC};
     rtf_search_store(*candidate, &cleared);
@@ -3742,10 +4805,30 @@ static inline bool rtf_reassembly_write_inserted_at_stage(
   return yielded;
 }
 
+#ifndef RTF_PARTIAL_CONTEXT_OBSERVE
+#define RTF_PARTIAL_CONTEXT_OBSERVE(event, candidate, state) ((void)0)
+#endif
+#ifndef RTF_SWAP_OBSERVE
+#define RTF_SWAP_OBSERVE(event, candidate, state) ((void)0)
+#endif
+
+#ifndef RTF_BYTE_CHILD_OBSERVE
+#define RTF_BYTE_CHILD_OBSERVE(event, candidate, state) ((void)0)
+#endif
+
+static inline bool rtf_reassembly_byte_progress(
+    uint64_t partial_blocks, uint64_t complete_bytes, uint64_t blocksize) {
+  return blocksize != 0 && partial_blocks != 0
+      && partial_blocks <= UINT64_MAX / blocksize
+      && complete_bytes != UINT64_MAX
+      && partial_blocks * blocksize > complete_bytes;
+}
+
 static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     CarveInfo **candidate, uint64_t gap_slot, bool *extended,
     uuid_string_t uuidp, uuid_string_t uuidc, RtfCarveState *state,
-    RtfCarveState *repair_owner, BlockVector *original) {
+    RtfCarveState *repair_owner, BlockVector *original,
+    bool completed_child) {
 
   RtfZipRepair *repair = repair_owner ? repair_owner->repair : NULL;
 
@@ -3785,6 +4868,11 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
       parent, gap_slot - 1);
   int64_t right_actual = -1;
   const bool preserve_existing_suffix = gap_slot < parent_blocks;
+  completed_child = completed_child && !extended && !repair && state->completed
+      && !(*candidate)->clone && preserve_existing_suffix
+      && parent_blocks < RTF_REASSEMBLY_COMPLETION_BLOCK_LIMIT
+      && scalpel_state.blocksize <= RTF_REASSEMBLY_COMPLETION_WINDOW_LIMIT
+                                      / (parent_blocks + 1);
 
   if (preserve_existing_suffix) {
     right_actual = blockvector_get_actual_blocknumber(parent, gap_slot);
@@ -4615,7 +5703,7 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
     bool verified_prefix_promising = false;
     uint64_t verified_prefix_validates_to = 0;
 
-    if (extended
+    if ((extended || completed_child)
         && choice_index < RTF_REASSEMBLY_PARTIAL_HYPOTHESIS_LIMIT
         && !choices[choice_index].terminal_only
         && verified_length > prefix_length + scalpel_state.blocksize) {
@@ -4731,6 +5819,10 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
                      > prefix_length + scalpel_state.blocksize;
 
     if (acceptable_hypothesis) {
+      if (state->completed && state->complete_bytes != UINT64_MAX
+          && trial_validates_to + 1 > state->complete_bytes) {
+        state->complete_bytes = trial_validates_to + 1;
+      }
       const uint64_t hypothesis_blocks = CEILDIV(
           trial_validates_to + 1, scalpel_state.blocksize);
 
@@ -4818,9 +5910,8 @@ static inline bool rtf_reassembly_insert_search(ThreadWork *work,
         if (clean_terminal_padding) {
           clean_terminal_hypotheses++;
         }
-        if (hypotheses_written >= preserved_hypothesis_limit) {
-          break;
-        }
+        // The loop condition stops at the cap after recording this trial.
+        // An early break here would replay its publication after a checkpoint.
       }
     }
 
@@ -4866,6 +5957,165 @@ rtf_insertion_choice_complete:
         blockvector_get_actual_blocknumber(parent, 0), gap_slot,
         right_actual, suffix_count, choice_count, hypotheses_written);
   }
+  if (state->progress.phase != RTF_SEARCH_PARTIAL && !extended && !repair
+      && preserve_existing_suffix && hypotheses_written != 0
+      && hypotheses_written <= preserved_hypothesis_limit) {
+    // A separate eight-output allowance leaves every old hypothesis available.
+    hypotheses_written += rtf_reassembly_write_completed_context(
+        candidate, parent, gap_slot, suffix, suffix_count, choices, choice_count);
+    // The completed-search caller advances to the next gap after this barrier.
+    // Restoring the same view must not publish these alternatives again.
+    state->progress.phase = RTF_SEARCH_PARTIAL;
+    progress->written = hypotheses_written;
+    progress->composed = composed_hypotheses_written;
+    progress->clean_terminal = clean_terminal_hypotheses;
+    progress->longest_complete = longest_complete_blocks;
+    if (completed_child && best_partial_apparent >= 0
+        && best_partial_apparent < image_blocks
+        && best_partial_blocks > gap_slot + 1
+        && best_partial_blocks <= parent_blocks + 1
+        && best_partial_suffix_blocks == best_partial_blocks - gap_slot - 1
+        && best_partial_suffix_blocks <= suffix_count
+        && rtf_reassembly_byte_progress(best_partial_blocks,
+                                        state->complete_bytes,
+                                        scalpel_state.blocksize)) {
+      RTF_BYTE_CHILD_OBSERVE("before-child", *candidate, state);
+      BlockVector *partial = NULL;
+      init_blockvector(scalpel_state.filemirror, &partial, best_partial_blocks, false);
+      for (uint64_t slot = 0; slot < gap_slot; slot++) {
+        blockvector_set_apparent_blocknumber(partial, slot,
+            blockvector_get_apparent_blocknumber(parent, slot));
+      }
+      blockvector_set_apparent_blocknumber(partial, gap_slot, best_partial_apparent);
+      for (uint64_t slot = 0; slot < best_partial_suffix_blocks; slot++) {
+        blockvector_set_apparent_blocknumber(partial, gap_slot + 1 + slot,
+                                             suffix[slot]);
+      }
+      inflate_blockvector(partial);
+      blockvector_set_data_length(partial,
+          best_partial_blocks * (uint64_t)scalpel_state.blocksize);
+      // The existing PARTIAL barrier covers both bounded context and this
+      // single nonrecursive child. Save parent accounting before child handoff.
+      rtf_search_save(*candidate, state);
+      RTF_BYTE_CHILD_OBSERVE("saved-parent", *candidate, state);
+      if (rtf_reassembly_explore_partial(work, candidate, partial, uuidp, uuidc)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+      RTF_BYTE_CHILD_OBSERVE("after-child", *candidate, state);
+    }
+    if (reassembly_check_kill_queue(work, candidate, uuidp, uuidc)) {
+      free(trial_data);
+      free(suffix);
+      return true;
+    }
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)
+        && rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                    state, NULL, NULL)) {
+      free(trial_data);
+      free(suffix);
+      return true;
+    }
+  }
+  // A shorter completion can occupy as many blocks as a useful partial.
+  // Keep the old child decision, but offer bounded terminal context after all
+  // old trials, using only their unused publication capacity.
+  if (state->progress.phase != RTF_SEARCH_PARTIAL
+      && extended && !repair && !(*candidate)->clone
+      && preserve_existing_suffix && best_partial_apparent >= 0
+      && !best_partial_integrity && best_partial_blocks <= longest_complete_blocks
+      && best_partial_blocks == parent_blocks + 1
+      && best_partial_suffix_blocks == suffix_count
+      && hypotheses_written != 0
+      && hypotheses_written < preserved_hypothesis_limit) {
+    RTF_PARTIAL_CONTEXT_OBSERVE("entry", *candidate, state);
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+      state->progress.phase = RTF_SEARCH_TRIAL;
+      if (rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                    state, NULL, NULL)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+    }
+    const uint64_t added = rtf_reassembly_write_terminal_continuations(
+        candidate, parent, gap_slot, suffix, suffix_count, choices, choice_count,
+        preserved_hypothesis_limit - hypotheses_written);
+    if (added != 0) {
+      hypotheses_written += added;
+      state->progress.phase = RTF_SEARCH_PARTIAL;
+      progress->written = hypotheses_written;
+      progress->composed = composed_hypotheses_written;
+      progress->clean_terminal = clean_terminal_hypotheses;
+      progress->longest_complete = longest_complete_blocks;
+      rtf_search_save(*candidate, state);
+      RTF_PARTIAL_CONTEXT_OBSERVE("saved", *candidate, state);
+      if (reassembly_check_kill_queue(work, candidate, uuidp, uuidc)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+      if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)
+          && rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                      state, NULL, NULL)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+    }
+  }
+  if (state->progress.phase != RTF_SEARCH_PARTIAL
+      && extended && !repair && !(*candidate)->clone && !preserve_existing_suffix
+      && !(best_partial_apparent >= 0
+          && (best_partial_integrity || best_partial_blocks > longest_complete_blocks))
+      && hypotheses_written != 0 && hypotheses_written <= preserved_hypothesis_limit) {
+    RTF_SWAP_OBSERVE("entry", *candidate, state);
+    if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)) {
+      state->progress.phase = RTF_SEARCH_TRIAL;
+      if (rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                    state, NULL, NULL)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+    }
+    uint64_t added = rtf_reassembly_write_adjacent_swap(
+        candidate, parent, gap_slot,
+        preserved_hypothesis_limit - hypotheses_written);
+    // Keep the old spare-capacity path. At saturation, give the distinct
+    // earlier-order search its own eight-output bound rather than replacing
+    // an old hypothesis. The existing PARTIAL barrier saves this accounting.
+    const uint64_t earlier_capacity = hypotheses_written == preserved_hypothesis_limit
+        ? RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT
+        : preserved_hypothesis_limit - hypotheses_written - added;
+    if (earlier_capacity != 0) {
+      added += rtf_reassembly_write_earlier_local(candidate, parent, gap_slot,
+          earlier_capacity);
+    }
+    if (added != 0) {
+      hypotheses_written += added;
+      state->progress.phase = RTF_SEARCH_PARTIAL;
+      progress->written = hypotheses_written;
+      progress->composed = composed_hypotheses_written;
+      progress->clean_terminal = clean_terminal_hypotheses;
+      progress->longest_complete = longest_complete_blocks;
+      rtf_search_save(*candidate, state);
+      RTF_SWAP_OBSERVE("saved", *candidate, state);
+      if (reassembly_check_kill_queue(work, candidate, uuidp, uuidc)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+      if (atomic_load_explicit(&REASS_RETURN_TO_IDLE, memory_order_acquire)
+          && rtf_zip_repair_checkpoint(work, *candidate, uuidp, uuidc,
+                                      state, NULL, NULL)) {
+        free(trial_data);
+        free(suffix);
+        return true;
+      }
+    }
+  }
   if (state->progress.phase != RTF_SEARCH_PARTIAL
       && extended && !(*candidate)->clone && best_partial_apparent >= 0
       && (best_partial_integrity
@@ -4891,6 +6141,23 @@ rtf_insertion_choice_complete:
         && hypotheses_written < preserved_hypothesis_limit
         && rtf_reassembly_write_adjacent_hypothesis(candidate, partial)) {
       hypotheses_written++;
+    }
+    if (!repair && preserve_existing_suffix && hypotheses_written != 0
+        && hypotheses_written < preserved_hypothesis_limit) {
+      hypotheses_written += rtf_reassembly_write_terminal_continuations(
+          candidate, parent, gap_slot, suffix, suffix_count, choices, choice_count,
+          preserved_hypothesis_limit - hypotheses_written);
+    }
+    // Preserve the old partial and its publications before offering bounded
+    // earlier-order alternatives on the original parent. Do not set PARTIAL
+    // until the existing save below: the old child must still be explored.
+    if (!repair && !preserve_existing_suffix && hypotheses_written != 0
+        && hypotheses_written <= preserved_hypothesis_limit) {
+      const uint64_t earlier_capacity = hypotheses_written == preserved_hypothesis_limit
+          ? RTF_REASSEMBLY_COMPLETION_OUTPUT_LIMIT
+          : preserved_hypothesis_limit - hypotheses_written;
+      hypotheses_written += rtf_reassembly_write_earlier_local(
+          candidate, parent, gap_slot, earlier_capacity);
     }
     state->progress.phase = RTF_SEARCH_PARTIAL;
     // The child can checkpoint independently; do not launch it again when the
@@ -4958,6 +6225,2372 @@ rtf_insertion_choice_complete:
   return false;
 }
 
+// An apparent ending followed by another control can justify an optional search,
+// but cannot establish provenance or reject the existing interpretation.
+//
+static inline bool rtf_completed_tail_group_cue(
+    const uint8_t *data, uint64_t length, uint64_t boundary,
+    const uint8_t *physical, uint64_t physical_length) {
+  if (!data || !physical || boundary == 0 || boundary >= length
+      || length - boundary >= physical_length || physical_length > 65536
+      || (data[boundary] != '\\'
+          && !isdigit((unsigned char)data[boundary]))
+      || memcmp(data + boundary, physical, (size_t)(length - boundary)) != 0) {
+    return false;
+  }
+  uint64_t start = boundary;
+  while (start != 0 && boundary - start < 64
+      && isalpha((unsigned char)data[start - 1])) {
+    start--;
+  }
+  if (start == 0 || start == boundary || boundary - start == 64
+      || data[start - 1] != '\\'
+      || (start > 1 && data[start - 2] == '\\')) {
+    return false;
+  }
+  uint64_t end = length;
+  while (end > boundary && (data[end - 1] == ' ' || data[end - 1] == '\t'
+      || data[end - 1] == '\r' || data[end - 1] == '\n')) {
+    end--;
+  }
+  if (end == boundary || data[end - 1] != '}') {
+    return false;
+  }
+  uint64_t at = length - boundary;
+  uint64_t limit = physical_length;
+  if (limit - at > 256) {
+    limit = at + 256;
+  }
+  while (at < limit && (physical[at] == ' ' || physical[at] == '\t'
+      || physical[at] == '\r' || physical[at] == '\n')) {
+    at++;
+  }
+  if (at == limit) {
+    return false;
+  }
+  const bool group = physical[at] == '{';
+  if (group) {
+    at++;
+    while (at < limit && (physical[at] == ' ' || physical[at] == '\t'
+        || physical[at] == '\r' || physical[at] == '\n')) {
+      at++;
+    }
+  }
+  if (at == limit || physical[at++] != '\\') {
+    return false;
+  }
+  if (group && at < limit && physical[at] == '*') {
+    at++;
+    while (at < limit && (physical[at] == ' ' || physical[at] == '\t'
+        || physical[at] == '\r' || physical[at] == '\n')) {
+      at++;
+    }
+    if (at == limit || physical[at++] != '\\') {
+      return false;
+    }
+  }
+  const uint64_t word = at;
+  while (at < limit && at - word < 64
+      && isalpha((unsigned char)physical[at])) {
+    at++;
+  }
+  return at != word && at < limit && at - word < 64
+      && !(at - word == 3 && memcmp(physical + word, "rtf", 3) == 0);
+}
+
+// Bounded optional search cues, never validation or output decisions.
+// The caller supplies an already completed extent; no pointers survive a query.
+#ifndef RESIDUAL_ADMISSION_H
+#define RESIDUAL_ADMISSION_H
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#define RESIDUAL_SUFFIX 1u
+#define RESIDUAL_ORPHAN_FONT 2u
+#define RESIDUAL_MAX_EXTENT UINT64_C(65536)
+#define RESIDUAL_MAX_QUERIES UINT64_C(128)
+#define RESIDUAL_BATCH_UNITS UINT64_C(1048576)
+#define RESIDUAL_QUERY_UNITS UINT64_C(262144)
+#define RESIDUAL_MAX_DEPTH 128
+#define RESIDUAL_MAX_WORD 64
+#define RESIDUAL_MIN_SUFFIX 8
+
+typedef struct ResidualBudget {
+  uint64_t queries_left, units_left;
+} ResidualBudget;
+
+typedef struct ResidualStats {
+  uint64_t queries, reads, compares, steps, skipped_binary, max_depth;
+  bool exhausted;
+} ResidualStats;
+
+typedef struct ResidualScan {
+  const uint8_t *data;
+  uint64_t extent, local_units;
+  ResidualBudget *budget;
+  ResidualStats *stats;
+} ResidualScan;
+
+typedef struct ResidualGroup {
+  uint64_t start;
+  uint8_t controls;
+  bool ignored, payload, font_table, own_table, star, font_number;
+} ResidualGroup;
+
+static inline bool
+residual_alpha(uint8_t c);
+static inline bool
+residual_digit(uint8_t c);
+static inline bool
+residual_charge(ResidualScan *scan, bool read);
+static inline uint8_t
+residual_byte(ResidualScan *scan, uint64_t at);
+static inline bool
+residual_equal(ResidualScan *scan, const uint8_t *word,
+    uint64_t length, const char *expected);
+static inline uint32_t
+residual_cue_query(const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary, ResidualBudget *budget,
+    ResidualStats *stats);
+static inline uint32_t
+residual_cue_sequence(const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary, ResidualBudget *query,
+    ResidualStats *stats);
+static inline uint32_t
+residual_cue_admission(const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t gap, bool pending, bool already_eligible,
+    ResidualStats *stats);
+
+static inline bool residual_alpha(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static inline bool residual_digit(uint8_t c) {
+  return c >= '0' && c <= '9';
+}
+
+static inline bool residual_charge(ResidualScan *scan, bool read) {
+  if (scan->budget->units_left == 0 || scan->local_units == RESIDUAL_QUERY_UNITS) {
+    scan->stats->exhausted = true;
+    return false;
+  }
+  scan->budget->units_left--;
+  scan->local_units++;
+  if (read) {
+    scan->stats->reads++;
+  }
+  else {
+    scan->stats->compares++;
+  }
+  return true;
+}
+
+static inline uint8_t residual_byte(ResidualScan *scan, uint64_t at) {
+  if (at >= scan->extent || !residual_charge(scan, true)) {
+    return 0;
+  }
+  return scan->data[at];
+}
+
+static inline bool residual_equal(ResidualScan *scan, const uint8_t *word,
+                                 uint64_t length, const char *expected) {
+  for (uint64_t i = 0; i < length; i++) {
+    if (!residual_charge(scan, false) || expected[i] == 0
+        || word[i] != (uint8_t)expected[i]) {
+      return false;
+    }
+  }
+  return expected[length] == 0;
+}
+
+// Fail closed on missing root context, excessive work, unsupported Unicode
+// fallback context, or malformed lexical state. False only skips an optional
+// search: it does not reject or change the existing completed hypothesis.
+static inline uint32_t residual_cue_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || extent > materialized
+      || extent > RESIDUAL_MAX_EXTENT || extent < 7 || blocksize == 0
+      || blocksize > RESIDUAL_MAX_EXTENT || boundary == 0
+      || boundary >= extent || boundary % blocksize != 0
+      || budget->queries_left == 0 || budget->units_left == 0) {
+    return 0;
+  }
+  budget->queries_left--;
+  stats->queries++;
+  stats->exhausted = false;
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  uint8_t suffix[RESIDUAL_MAX_WORD];
+  uint64_t suffix_length = 0;
+  while (suffix_length < sizeof(suffix) && suffix_length < extent - boundary) {
+    const uint8_t c = residual_byte(&scan, boundary + suffix_length);
+    if (!residual_alpha(c)) {
+      break;
+    }
+    suffix[suffix_length++] = c;
+  }
+  bool want_suffix = suffix_length >= RESIDUAL_MIN_SUFFIX
+      && suffix_length < sizeof(suffix) && suffix_length < extent - boundary;
+  uint64_t right = extent - boundary;
+  if (right > blocksize) {
+    right = blocksize;
+  }
+  if (right > 512) {
+    right = 512;
+  }
+  // This raw prefilter only avoids unnecessary anchored scans. The actual
+  // decision below requires lexical group/escape/binary context.
+  bool want_font = false;
+  const char *font = "\\fcharset";
+  for (uint64_t i = 0; i + 9 <= right && !stats->exhausted; i++) {
+    uint64_t j = 0;
+    while (j < 9 && residual_byte(&scan, boundary + i + j) == (uint8_t)font[j]) {
+      j++;
+    }
+    if (j == 9) {
+      want_font = true;
+      break;
+    }
+  }
+  if ((!want_suffix && !want_font) || stats->exhausted) {
+    return 0;
+  }
+  ResidualGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint64_t at = 0, depth = 0, first_orphan = UINT64_MAX;
+  const uint64_t stop = boundary + right;
+  bool table_closed = false, prior_suffix = false, plain_boundary = false;
+  while (at < stop && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      ResidualGroup child = {0};
+      if (depth != 0) {
+        child.ignored = groups[depth - 1].ignored;
+        child.payload = groups[depth - 1].payload;
+        child.font_table = groups[depth - 1].font_table;
+      }
+      child.start = start;
+      groups[depth++] = child;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    ResidualGroup *g = &groups[depth - 1];
+    if (c == '}') {
+      if (g->own_table && !g->ignored) {
+        table_closed = true;
+      }
+      if (--depth == 0) {
+        break;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (start == boundary && !g->ignored && !g->payload) {
+        plain_boundary = true;
+      }
+      continue;
+    }
+    if (at == extent) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*') {
+        g->star = true;
+      }
+      uint64_t escaped = next == '\'' ? 3 : 1;
+      if (escaped > extent - at) {
+        return 0;
+      }
+      at += escaped;
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t n = 0;
+    while (at < extent && residual_alpha(next)) {
+      if (n == sizeof(word)) {
+        return 0;
+      }
+      word[n++] = next;
+      at++;
+      next = residual_byte(&scan, at);
+    }
+    bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (at < extent && next == ' ') {
+      at++;
+    }
+    const bool table = residual_equal(&scan, word, n, "fonttbl");
+    if (g->star) {
+      // Latent styles are a recognized starred textual destination. Unknown
+      // starred destinations remain opaque; inherited opacity cannot be cleared.
+      g->ignored |= !table && !residual_equal(&scan, word, n, "latentstyles");
+      g->star = false;
+    }
+    if (table && !g->ignored) {
+      g->font_table = g->own_table = true;
+    }
+    if (residual_equal(&scan, word, n, "pict")
+        || residual_equal(&scan, word, n, "objdata")
+        || residual_equal(&scan, word, n, "themedata")) {
+      g->payload = true;
+    }
+    if (residual_equal(&scan, word, n, "u")) {
+      return 0;
+    }
+    if (residual_equal(&scan, word, n, "bin")) {
+      if (!numbered || negative || number > extent - at) {
+        return 0;
+      }
+      stats->skipped_binary += number;
+      at += number;
+      continue;
+    }
+    if (g->controls < 7) {
+      g->controls++;
+    }
+    if (g->controls <= 6 && numbered && !negative) {
+      if (residual_equal(&scan, word, n, "f")) {
+        g->font_number = true;
+      }
+      if (g->font_number && !g->font_table && !g->ignored && !g->payload
+          && table_closed && first_orphan == UINT64_MAX
+          && residual_equal(&scan, word, n, "fcharset")) {
+        first_orphan = g->start;
+      }
+    }
+    if (want_suffix && at <= boundary && !g->ignored && !g->payload
+        && n > suffix_length) {
+      bool match = true;
+      for (uint64_t i = 0; i < suffix_length; i++) {
+        if (!residual_charge(&scan, false)
+            || word[n - suffix_length + i] != suffix[i]) {
+          match = false;
+          break;
+        }
+      }
+      prior_suffix |= match;
+    }
+  }
+  if (stats->exhausted) {
+    return 0;
+  }
+  uint32_t result = want_suffix && prior_suffix && plain_boundary ? RESIDUAL_SUFFIX : 0;
+  if (want_font && first_orphan != UINT64_MAX
+      && first_orphan / blocksize == boundary / blocksize) {
+    result |= RESIDUAL_ORPHAN_FONT;
+  }
+  return result;
+}
+
+// Optional font-record evidence. This never validates or rejects an RTF.
+#define RESIDUAL_FONT_RECORD 4u
+
+typedef struct RtfFontRecordGroup {
+  uint64_t start, first_font;
+  uint8_t styles, semicolons, controls;
+  bool table, own_table, record, ignored, star;
+  bool font_seen, font_before, mixed_after, ambiguous, name_started;
+  bool record_child, alternate, parent_ambiguous;
+} RtfFontRecordGroup;
+
+static inline uint8_t
+rtf_font_record_style(ResidualScan *scan, const uint8_t *word, uint64_t length);
+static inline uint32_t
+rtf_font_record_query(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats);
+
+// These are stylesheet relationship/record properties, not font-name words.
+// Matching still charges the shared optional-query work budget.
+//
+static inline uint8_t rtf_font_record_style(
+    ResidualScan *scan, const uint8_t *word, uint64_t length) {
+  static const char *const properties[] = {
+    "sbasedon", "snext", "slink", "spriority", "styrsid"
+  };
+  for (uint8_t i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
+    if (residual_equal(scan, word, length, properties[i])) {
+      return (uint8_t)(1u << i);
+    }
+  }
+  return 0;
+}
+
+// After old cues decline, inspect only the remainder of their existing budget.
+// A direct font-table child must close within the local right-hand window and
+// contain exactly one internal block boundary and one unescaped semicolon.
+// Unknown starred, binary, payload and Unicode contexts are not evidence.
+//
+static inline uint32_t rtf_font_record_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || blocksize > RESIDUAL_MAX_EXTENT
+      || boundary == 0 || boundary >= extent || boundary % blocksize != 0
+      || budget->units_left == 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  uint64_t right = extent - boundary;
+  if (right > blocksize) {
+    right = blocksize;
+  }
+  if (right > 512) {
+    right = 512;
+  }
+  const uint64_t stop = boundary + right;
+  RtfFontRecordGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint64_t at = 0, depth = 0;
+  while (at < stop && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      RtfFontRecordGroup child = {0};
+      child.start = start;
+      if (depth != 0) {
+        child.table = groups[depth - 1].table;
+        child.ignored = groups[depth - 1].ignored;
+        child.record = groups[depth - 1].own_table;
+        child.record_child = groups[depth - 1].record;
+        child.parent_ambiguous = groups[depth - 1].ambiguous
+            || groups[depth - 1].semicolons != 0;
+        // Nested structure is uncertain until a simple starred alternate-name
+        // destination closes. Never flatten its text into record evidence.
+        if (child.record_child || groups[depth - 1].semicolons != 0) {
+          groups[depth - 1].ambiguous = true;
+        }
+        groups[depth - 1].alternate = false;
+      }
+      groups[depth++] = child;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    RtfFontRecordGroup *g = &groups[depth - 1];
+    if (c == '}') {
+      const bool role_mix = g->styles != 0
+          && (g->styles & (g->styles - 1)) != 0;
+      if (g->record && !g->own_table && !g->ignored && !g->ambiguous
+          && g->font_before && g->semicolons == 1
+          && g->start >= boundary - blocksize && g->start < boundary
+          && (g->mixed_after || role_mix) && !stats->exhausted) {
+        return RESIDUAL_FONT_RECORD;
+      }
+      if (g->record_child && g->alternate && depth > 1) {
+        groups[depth - 2].ambiguous = g->parent_ambiguous;
+      }
+      if (--depth == 0) {
+        break;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == ';') {
+        if (g->semicolons != UINT8_MAX) {
+          g->semicolons++;
+        }
+      }
+      else if (g->semicolons != 0 && c != ' ' && c != '\t'
+          && c != '\r' && c != '\n') {
+        g->ambiguous = true;
+      }
+      else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        g->name_started = true;
+      }
+      continue;
+    }
+    if (at == extent) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*') {
+        g->star = true;
+      }
+      else {
+        // Escaped text is still name content, including unknown symbols.
+        // A post-terminator character makes this record ambiguous too.
+        g->name_started = true;
+        g->ambiguous |= g->semicolons != 0;
+      }
+      const uint64_t escaped = next == '\'' ? 3 : 1;
+      if (escaped > extent - at) {
+        return 0;
+      }
+      if (next == '\''
+          && (!rtf_ascii_hex(residual_byte(&scan, at + 1))
+              || !rtf_ascii_hex(residual_byte(&scan, at + 2)))) {
+        return 0;
+      }
+      at += escaped;
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t n = 0;
+    while (at < extent && residual_alpha(next)) {
+      if (n == sizeof(word)) {
+        return 0;
+      }
+      word[n++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (at < extent && next == ' ') {
+      at++;
+    }
+    if (g->controls != UINT8_MAX) {
+      g->controls++;
+    }
+    g->alternate = g->controls == 1 && g->record_child && g->star
+        && !g->name_started && depth > 1
+        && groups[depth - 2].font_seen
+        && residual_equal(&scan, word, n, "falt");
+    g->ignored |= g->star;
+    g->star = false;
+    // Abstention avoids interpreting raw/Unicode bytes as font structure.
+    if (residual_equal(&scan, word, n, "u")
+        || residual_equal(&scan, word, n, "bin")
+        || residual_equal(&scan, word, n, "pict")
+        || residual_equal(&scan, word, n, "objdata")
+        || residual_equal(&scan, word, n, "themedata")) {
+      return 0;
+    }
+    if (residual_equal(&scan, word, n, "fonttbl") && !g->ignored
+        && depth == 2 && g->controls == 1 && !g->name_started) {
+      g->table = g->own_table = true;
+    }
+    if (!g->record || g->ignored || g->own_table) {
+      continue;
+    }
+    if (g->semicolons != 0) {
+      g->ambiguous = true;
+    }
+    if (numbered && !negative && residual_equal(&scan, word, n, "f")) {
+      if (!g->font_seen) {
+        g->font_seen = true;
+        g->first_font = number;
+        g->font_before = at <= boundary && g->controls <= 3 && !g->name_started;
+      }
+      else if (number != g->first_font) {
+        if (start >= boundary && !g->name_started) {
+          g->mixed_after = true;
+        }
+        else {
+          g->ambiguous = true;
+        }
+      }
+    }
+    if (numbered && !negative && start >= boundary) {
+      g->styles |= rtf_font_record_style(&scan, word, n);
+    }
+  }
+  return 0;
+}
+
+// Recognize only literal-byte and hexadecimal Unicode fallback units. Other
+// legal RTF fallback forms remain unsupported by this optional search cue.
+//
+static inline bool
+rtf_control_join_skip_fallback(ResidualScan *scan, uint64_t *at,
+    uint64_t count);
+
+static inline bool rtf_control_join_skip_fallback(
+    ResidualScan *scan, uint64_t *at, uint64_t count) {
+  if (*at > scan->extent || count > scan->extent - *at) {
+    return false;
+  }
+  for (uint64_t i = 0; i < count; i++) {
+    if (*at == scan->extent) {
+      return false;
+    }
+    const uint8_t c = residual_byte(scan, (*at)++);
+    if (c < 0x20 || c == '{' || c == '}') {
+      return false;
+    }
+    if (c == '\\') {
+      if (scan->extent - *at < 3
+          || residual_byte(scan, *at) != '\''
+          || !rtf_ascii_hex(residual_byte(scan, *at + 1))
+          || !rtf_ascii_hex(residual_byte(scan, *at + 2))) {
+        return false;
+      }
+      *at += 3;
+    }
+  }
+  return !scan->stats->exhausted;
+}
+
+// A novel joined control word may hide a missing fragment. Prior occurrences
+// are candidate-local evidence only; this never changes parser acceptance.
+#define RESIDUAL_CONTROL_JOIN 8u
+#define RESIDUAL_INFO_JOIN 16u
+
+static inline uint32_t
+rtf_control_join_query(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats);
+
+static inline uint32_t
+rtf_control_join_scan(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats,
+    bool unicode_mode, bool *unicode_seen, bool info_mode);
+
+// Both modes use identical evidence/order checks and the caller's remaining
+// work allowance. Unicode mode only suppresses supported fallback bytes.
+//
+static inline uint32_t rtf_control_join_scan(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats,
+    bool unicode_mode, bool *unicode_seen, bool info_mode) {
+  if (!data || !budget || !stats || stats->exhausted
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || boundary == 0 || boundary >= extent
+      || boundary % blocksize != 0 || budget->units_left == 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  uint64_t left = boundary;
+  while (left > 0 && boundary - left < RESIDUAL_MAX_WORD
+      && residual_alpha(residual_byte(&scan, left - 1))) {
+    left--;
+  }
+  const uint64_t prefix = boundary - left;
+  if (prefix < 4 || prefix >= RESIDUAL_MAX_WORD || left == 0
+      || residual_byte(&scan, left - 1) != '\\') {
+    return 0;
+  }
+  uint8_t joined[RESIDUAL_MAX_WORD];
+  uint64_t joined_length = 0;
+  while (left + joined_length < extent && joined_length < sizeof(joined)) {
+    const uint8_t c = residual_byte(&scan, left + joined_length);
+    if (!residual_alpha(c)) {
+      break;
+    }
+    joined[joined_length++] = c;
+  }
+  if (joined_length <= prefix || joined_length == sizeof(joined)
+      || left + joined_length == extent || stats->exhausted) {
+    return 0;
+  }
+  if (info_mode) {
+    static const char *const destinations[] = {
+      "title", "subject", "author", "manager", "company", "operator",
+      "category", "keywords", "comment", "doccomm", "hlinkbase"
+    };
+    bool known = false;
+    for (size_t i = 0; i < sizeof(destinations) / sizeof(destinations[0]); i++) {
+      known |= residual_equal(&scan, joined, prefix, destinations[i]);
+    }
+    if (!known || stats->exhausted) {
+      return 0;
+    }
+  }
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  ResidualGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint64_t unicode_counts[RESIDUAL_MAX_DEPTH];
+  bool information_groups[RESIDUAL_MAX_DEPTH];
+  uint64_t at = 0, depth = 0, prior = 0, whole = 0;
+  bool anchored = false, closed = false;
+  while (at < extent && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      ResidualGroup child = {0};
+      if (info_mode) {
+        child.start = start;
+        information_groups[depth] = false;
+      }
+      if (depth != 0) {
+        child.ignored = groups[depth - 1].ignored;
+        child.payload = groups[depth - 1].payload;
+      }
+      if (unicode_mode) {
+        unicode_counts[depth] = depth == 0 ? 1 : unicode_counts[depth - 1];
+      }
+      groups[depth++] = child;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    ResidualGroup *g = &groups[depth - 1];
+    if (c == '}') {
+      if (--depth == 0) {
+        closed = true;
+        break;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == 0 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+        return 0;
+      }
+      continue;
+    }
+    if (at == extent) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*') {
+        g->star = true;
+      }
+      const uint64_t escaped = next == '\'' ? 3 : 1;
+      if (escaped > extent - at) {
+        return 0;
+      }
+      if (next == '\'' && (!rtf_ascii_hex(residual_byte(&scan, at + 1))
+          || !rtf_ascii_hex(residual_byte(&scan, at + 2)))) {
+        return 0;
+      }
+      at += escaped;
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t count = 0;
+    while (at < extent && residual_alpha(next)) {
+      if (count == sizeof(word)) {
+        return 0;
+      }
+      word[count++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (at < extent && next == ' ') {
+      at++;
+    }
+    g->ignored |= g->star;
+    g->star = false;
+    if (info_mode && depth == 2 && start == g->start + 1
+        && !g->ignored && !g->payload
+        && residual_equal(&scan, word, count, "info")) {
+      information_groups[depth - 1] = true;
+    }
+    if (unicode_mode && residual_equal(&scan, word, count, "uc")) {
+      if (!numbered || negative) {
+        return 0;
+      }
+      unicode_counts[depth - 1] = number;
+      continue;
+    }
+    if (residual_equal(&scan, word, count, "u")) {
+      if (!unicode_mode) {
+        *unicode_seen = true;
+        return 0;
+      }
+      // Some writers use an unsigned 16-bit value. It is not cue evidence;
+      // only the inherited fallback count determines the following skip.
+      if (!numbered || (negative ? number > 32768 : number > 65535)
+          || !rtf_control_join_skip_fallback(
+                 &scan, &at, unicode_counts[depth - 1])) {
+        return 0;
+      }
+      continue;
+    }
+    if (residual_equal(&scan, word, count, "bin")) {
+      if (!numbered || negative || number > extent - at) {
+        return 0;
+      }
+      stats->skipped_binary += number;
+      at += number;
+      continue;
+    }
+    if (residual_equal(&scan, word, count, "pict")
+        || residual_equal(&scan, word, count, "objdata")
+        || residual_equal(&scan, word, count, "themedata")) {
+      g->payload = true;
+    }
+    if (g->ignored || g->payload || (count != prefix && count != joined_length)) {
+      continue;
+    }
+    bool match = true;
+    for (uint64_t i = 0; i < count; i++) {
+      if (!residual_charge(&scan, false) || word[i] != joined[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match && count == prefix && at <= boundary) {
+      prior++;
+    }
+    if (match && count == joined_length) {
+      whole++;
+      anchored |= start + 1 == left && (!info_mode
+          || (depth == 3 && information_groups[depth - 2]
+              && start == g->start + 1));
+    }
+  }
+  return !stats->exhausted && closed && anchored && (info_mode || prior >= 2)
+      && whole == 1 ? (info_mode ? RESIDUAL_INFO_JOIN : RESIDUAL_CONTROL_JOIN) : 0;
+}
+
+// Preserve the old pass exactly. A Unicode-only abstention can try the narrow
+// scanner with the same remaining allowance, never a replenished query budget.
+//
+static inline uint32_t rtf_control_join_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  bool unicode_seen = false;
+  const uint32_t old = rtf_control_join_scan(data, materialized, extent,
+      blocksize, boundary, budget, stats, false, &unicode_seen, false);
+  if (old != 0 || !unicode_seen || stats->exhausted) {
+    return old;
+  }
+  return rtf_control_join_scan(data, materialized, extent, blocksize,
+      boundary, budget, stats, true, NULL, false);
+}
+
+// Advisory evidence only: a definition-free row between compatible explicit
+// rows may span a missing fragment. Unsupported contexts skip this query.
+#define RESIDUAL_TABLE_ROW 32u
+
+static inline uint32_t
+rtf_table_row_query(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats);
+
+// Require root-level table controls, one explicit definition per row, and
+// matching complete rows on both sides. All reads/comparisons share the old
+// caller's remaining allowance; no state, output, or acceptance is changed.
+//
+static inline uint32_t rtf_table_row_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || boundary == 0 || boundary >= extent
+      || boundary % blocksize != 0 || budget->units_left == 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  uint64_t at = 0, depth = 0, start_row = 0;
+  uint64_t definitions = 0, cells = 0, previous = 0, wanted = 0;
+  bool active = false, in_table = false, awaiting = false, supported = false;
+  bool closed = false;
+  while (at < extent && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      if (depth != 0 && !active) {
+        if (awaiting) {
+          return 0;
+        }
+        previous = 0;
+      }
+      depth++;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    if (c == '}') {
+      if (--depth == 0) {
+        closed = true;
+        break;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == 0 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+        return 0;
+      }
+      if (!active && c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+        if (awaiting) {
+          return 0;
+        }
+        previous = 0;
+      }
+      continue;
+    }
+    if (at == extent) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      // A starred extension can change destination semantics. Do not infer
+      // table evidence from it, even when its contents happen to be textual.
+      if (next == '*') {
+        return 0;
+      }
+      const uint64_t escaped = next == '\'' ? 3 : 1;
+      if (escaped > extent - at || (next == '\''
+          && (!rtf_ascii_hex(residual_byte(&scan, at + 1))
+              || !rtf_ascii_hex(residual_byte(&scan, at + 2))))) {
+        return 0;
+      }
+      at += escaped;
+      if (!active) {
+        if (awaiting) {
+          return 0;
+        }
+        previous = 0;
+      }
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t count = 0;
+    while (at < extent && residual_alpha(next)) {
+      if (count == sizeof(word)) {
+        return 0;
+      }
+      word[count++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (negative && !numbered) {
+      return 0;
+    }
+    if (at < extent && next == ' ') {
+      at++;
+    }
+    if ((word[0] == 'u' && residual_equal(&scan, word, count, "u"))
+        || (word[0] == 'b' && residual_equal(&scan, word, count, "bin"))
+        || (word[0] == 'p' && residual_equal(&scan, word, count, "pict"))
+        || (word[0] == 'o' && residual_equal(&scan, word, count, "objdata"))
+        || (word[0] == 't' && residual_equal(&scan, word, count, "themedata"))
+        || (word[0] == 'n' && (residual_equal(&scan, word, count, "nestcell")
+            || residual_equal(&scan, word, count, "nestrow")
+            || residual_equal(&scan, word, count, "nesttableprops")
+            || residual_equal(&scan, word, count, "nonesttables")))) {
+      return 0;
+    }
+    const bool begin = word[0] == 't' && residual_equal(&scan, word, count, "trowd");
+    const bool definition = word[0] == 'c' && residual_equal(&scan, word, count, "cellx");
+    const bool cell = word[0] == 'c' && residual_equal(&scan, word, count, "cell");
+    const bool row = word[0] == 'r' && residual_equal(&scan, word, count, "row");
+    const bool intbl = word[0] == 'i' && residual_equal(&scan, word, count, "intbl");
+    const bool itap = word[0] == 'i' && residual_equal(&scan, word, count, "itap");
+    const bool pard = word[0] == 'p' && residual_equal(&scan, word, count, "pard");
+    if ((begin || definition || cell || row || intbl || itap || pard) && depth != 1) {
+      return 0;
+    }
+    if ((begin || cell || row) && (numbered || negative)) {
+      return 0;
+    }
+    if (itap && (!numbered || negative || number > 1)) {
+      return 0;
+    }
+    if (intbl) {
+      if (negative || (numbered && number > 1)) {
+        return 0;
+      }
+      in_table = !numbered || number != 0;
+    }
+    if (pard || (itap && number == 0)) {
+      in_table = false;
+      if (!active) {
+        if (awaiting) {
+          return 0;
+        }
+        previous = 0;
+      }
+    }
+    if (begin) {
+      if (active) {
+        return 0;
+      }
+      active = true;
+      start_row = start;
+      definitions = cells = 0;
+    }
+    if (definition) {
+      if (!active || cells != 0 || !numbered) {
+        return 0;
+      }
+      definitions++;
+    }
+    if (cell) {
+      if (!active || !in_table) {
+        return 0;
+      }
+      cells++;
+    }
+    if (row) {
+      if (!active || cells == 0) {
+        return 0;
+      }
+      const bool complete = definitions != 0 && definitions == cells;
+      if (awaiting) {
+        if (!complete || definitions != wanted) {
+          return 0;
+        }
+        supported = true;
+        awaiting = false;
+      }
+      if (start_row < boundary && boundary < start && definitions == 0
+          && previous != 0 && cells != previous
+          && start_row / blocksize + 1 == boundary / blocksize
+          && (at - 1) / blocksize == boundary / blocksize) {
+        awaiting = true;
+        wanted = previous;
+      }
+      previous = complete ? definitions : 0;
+      active = false;
+    }
+  }
+  return !stats->exhausted && closed && !active && !awaiting && supported
+      ? RESIDUAL_TABLE_ROW : 0;
+}
+
+static inline bool
+rtf_optional_text_pair(ResidualScan *scan, uint64_t *at);
+static inline bool
+rtf_optional_escape(ResidualScan *scan, uint64_t *at, uint8_t symbol);
+
+// A high byte is supported only with an immediate raw ASCII alphanumeric.
+// Consume that byte too: neither possible text interpretation supplies syntax
+// or name evidence. This is an optional-query subset, not an encoding decoder.
+// The caller has already charged the high byte and must clear text evidence.
+//
+static inline bool rtf_optional_text_pair(ResidualScan *scan, uint64_t *at) {
+  if (scan->stats->exhausted || *at >= scan->extent) {
+    return false;
+  }
+  const uint8_t next = residual_byte(scan, *at);
+  if (!residual_charge(scan, false)
+      || !(residual_alpha(next) || residual_digit(next))) {
+    return false;
+  }
+  (*at)++;
+  return !scan->stats->exhausted;
+}
+
+// The already-charged symbol is at *at, after the escape's backslash. Hex
+// digits and decoding are charged here. On success the entire escaped text
+// unit (and any neutral high-byte trail) is consumed, never rescanned as syntax.
+// Callers still enforce their original star, ignored-group and text policies.
+//
+static inline bool rtf_optional_escape(
+    ResidualScan *scan, uint64_t *at, uint8_t symbol) {
+  if (scan->stats->exhausted || *at >= scan->extent
+      || symbol < 0x20 || symbol >= 0x7f) {
+    return false;
+  }
+  uint64_t next = *at + 1;
+  if (symbol == '\'') {
+    if (scan->extent - *at < 3) {
+      return false;
+    }
+    uint8_t decoded = 0;
+    for (uint64_t i = 1; i <= 2; i++) {
+      const uint8_t digit = residual_byte(scan, *at + i);
+      if (!residual_charge(scan, false) || !rtf_ascii_hex(digit)) {
+        return false;
+      }
+      const uint8_t value = residual_digit(digit) ? digit - '0'
+          : (digit >= 'a' ? digit - 'a' : digit - 'A') + 10;
+      decoded = (uint8_t)((decoded << 4) | value);
+    }
+    next += 2;
+    if (decoded < 0x20 || decoded == 0x7f
+        || (decoded >= 0x80 && !rtf_optional_text_pair(scan, &next))) {
+      return false;
+    }
+  }
+  *at = next;
+  return !scan->stats->exhausted;
+}
+
+// Optional local writer-pattern evidence, never a validity or spelling rule.
+// Legal short controls can satisfy this pattern; parser acceptance is unchanged.
+#define RESIDUAL_SHORT_CONTROL 64u
+
+typedef struct RtfShortWord {
+  uint32_t start, end, group;
+  uint8_t length;
+  bool numeric;
+} RtfShortWord;
+
+typedef struct RtfShortGroup {
+  uint32_t start;
+  bool ignored, payload, fresh;
+} RtfShortGroup;
+
+typedef struct RtfShortEvidence {
+  RtfShortWord target[5], spelling;
+  uint32_t short_start;
+  uint8_t short_length, occurrences, witnesses;
+  bool found, conflict;
+} RtfShortEvidence;
+
+static inline bool
+rtf_short_word_equal(ResidualScan *scan, const RtfShortWord *left,
+    const RtfShortWord *right, uint64_t length);
+static inline bool
+rtf_short_control_scan(ResidualScan *scan, uint64_t boundary,
+    RtfShortEvidence *evidence, bool peers);
+static inline uint32_t
+rtf_short_control_query(const uint8_t *data, uint64_t materialized,
+    uint64_t extent, uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats);
+
+// Names are kept as bounded input offsets, not an allocated token inventory.
+// Every source read and byte comparison consumes the caller's shared budget.
+//
+static inline bool rtf_short_word_equal(
+    ResidualScan *scan, const RtfShortWord *left,
+    const RtfShortWord *right, uint64_t length) {
+  for (uint64_t i = 0; i < length; i++) {
+    const uint8_t a = residual_byte(scan, left->start + i);
+    const uint8_t b = residual_byte(scan, right->start + i);
+    if (!residual_charge(scan, false) || a != b) {
+      return false;
+    }
+  }
+  return !scan->stats->exhausted;
+}
+
+// Both passes stream through a closed root. Group openings identify instances;
+// equal depth does not. A window never crosses text, escapes, or a subgroup.
+// Actual Unicode fallback and binary data skip the entire optional query.
+//
+static inline bool rtf_short_control_scan(
+    ResidualScan *scan, uint64_t boundary,
+    RtfShortEvidence *evidence, bool peers) {
+  RtfShortGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  RtfShortWord window[5] = {{0}};
+  uint64_t at = 0, depth = 0, count = 0;
+  while (at < scan->extent && !scan->stats->exhausted) {
+    scan->stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(scan, at++);
+    if (c >= 0x7f) {
+      if (c == 0x7f || depth == 0 || !rtf_optional_text_pair(scan, &at)) {
+        return false;
+      }
+      count = 0;
+      groups[depth - 1].fresh = false;
+      continue;
+    }
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return false;
+      }
+      RtfShortGroup group = {.start = (uint32_t)start, .fresh = true};
+      if (depth != 0) {
+        group.ignored = groups[depth - 1].ignored;
+        group.payload = groups[depth - 1].payload;
+        groups[depth - 1].fresh = false;
+      }
+      groups[depth++] = group;
+      if (depth > scan->stats->max_depth) {
+        scan->stats->max_depth = depth;
+      }
+      count = 0;
+      continue;
+    }
+    if (depth == 0) {
+      return false;
+    }
+    RtfShortGroup *group = &groups[depth - 1];
+    if (c == '}') {
+      count = 0;
+      if (--depth == 0) {
+        return !scan->stats->exhausted;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == 0 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+        return false;
+      }
+      if (c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+        count = 0;
+        group->fresh = false;
+      }
+      continue;
+    }
+    if (at == scan->extent) {
+      return false;
+    }
+    uint8_t next = residual_byte(scan, at);
+    if (!residual_alpha(next)) {
+      count = 0;
+      if (next == '*') {
+        if (!group->fresh) {
+          return false;
+        }
+        group->ignored = true;
+      }
+      else {
+        group->fresh = false;
+      }
+      if (!rtf_optional_escape(scan, &at, next)) {
+        return false;
+      }
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t length = 0;
+    const uint64_t word_start = at;
+    while (at < scan->extent && residual_alpha(next)) {
+      if (length == sizeof(word) - 1) {
+        return false;
+      }
+      word[length++] = next;
+      next = residual_byte(scan, ++at);
+    }
+    const uint64_t end = at;
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(scan, ++at);
+    }
+    bool numeric = false;
+    uint64_t number = 0;
+    while (at < scan->extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return false;
+      }
+      numeric = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(scan, ++at);
+    }
+    if (negative && !numeric) {
+      return false;
+    }
+    if (at < scan->extent && next == ' ') {
+      at++;
+    }
+    if ((word[0] == 'u' && residual_equal(scan, word, length, "u"))
+        || (word[0] == 'b' && residual_equal(scan, word, length, "bin"))) {
+      return false;
+    }
+    // No fallback is interpreted: any later u control aborts both passes.
+    // A legal uc declaration alone is only a break in local control context.
+    if (word[0] == 'u' && residual_equal(scan, word, length, "uc")) {
+      if (!numeric || negative || number > RESIDUAL_MAX_EXTENT) {
+        return false;
+      }
+      count = 0;
+      group->fresh = false;
+      continue;
+    }
+    const bool payload = (word[0] == 'p' && residual_equal(scan, word, length, "pict"))
+        || (word[0] == 'o' && residual_equal(scan, word, length, "objdata"))
+        || (word[0] == 't' && residual_equal(scan, word, length, "themedata"));
+    if (payload) {
+      if (!group->fresh) {
+        return false;
+      }
+      group->payload = true;
+    }
+    group->fresh = false;
+    if (group->ignored || group->payload) {
+      count = 0;
+      continue;
+    }
+    const RtfShortWord token = {(uint32_t)word_start, (uint32_t)end,
+        group->start, (uint8_t)length, numeric};
+    if (!peers && length == evidence->short_length) {
+      const RtfShortWord short_word = {.start = evidence->short_start};
+      if (rtf_short_word_equal(scan, &token, &short_word, length)) {
+        if (++evidence->occurrences > 1) {
+          return false;
+        }
+      }
+    }
+    if (count == 5) {
+      for (uint64_t i = 0; i < 4; i++) {
+        window[i] = window[i + 1];
+      }
+      count--;
+    }
+    window[count++] = token;
+    if (count != 5) {
+      continue;
+    }
+    const RtfShortWord *middle = &window[2];
+    if (!peers) {
+      if (middle->end == boundary && middle->numeric
+          && middle->start == evidence->short_start) {
+        for (uint64_t i = 0; i < 5; i++) {
+          evidence->target[i] = window[i];
+        }
+        evidence->found = true;
+      }
+      continue;
+    }
+    const RtfShortWord *target = &evidence->target[2];
+    if (middle->end >= boundary || middle->group != target->group
+        || middle->length <= target->length || middle->numeric != target->numeric
+        || !rtf_short_word_equal(scan, middle, target, target->length)) {
+      continue;
+    }
+    bool match = true;
+    for (uint64_t i = 0; i < 5 && match; i++) {
+      if (i != 2) {
+        const RtfShortWord *wanted = &evidence->target[i];
+        match = window[i].length == wanted->length
+            && window[i].numeric == wanted->numeric
+            && rtf_short_word_equal(scan, &window[i], wanted, wanted->length);
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    if (evidence->witnesses == 0) {
+      evidence->spelling = *middle;
+    }
+    else if (middle->length != evidence->spelling.length
+        || !rtf_short_word_equal(scan, middle, &evidence->spelling, middle->length)) {
+      evidence->conflict = true;
+    }
+    if (evidence->witnesses < 2) {
+      evidence->witnesses++;
+    }
+  }
+  return false;
+}
+
+// A raw seam prefilter cannot admit anything: both complete lexical scans are
+// mandatory. They share one ResidualScan and the unchanged remaining allowance.
+//
+static inline uint32_t rtf_short_control_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted || budget->units_left == 0
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || boundary == 0 || boundary >= extent
+      || boundary % blocksize != 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  uint64_t end = boundary;
+  uint8_t next = residual_byte(&scan, boundary);
+  if (next == '-' && boundary + 1 < extent) {
+    next = residual_byte(&scan, boundary + 1);
+  }
+  if (!residual_digit(next)) {
+    return 0;
+  }
+  RtfShortEvidence evidence = {0};
+  while (end > 0 && residual_alpha(residual_byte(&scan, end - 1))) {
+    if (++evidence.short_length > 3) {
+      return 0;
+    }
+    end--;
+  }
+  if (end == 0 || evidence.short_length == 0
+      || residual_byte(&scan, end - 1) != '\\' || stats->exhausted) {
+    return 0;
+  }
+  evidence.short_start = (uint32_t)end;
+  if (!rtf_short_control_scan(&scan, boundary, &evidence, false)
+      || !evidence.found || evidence.occurrences != 1 || stats->exhausted) {
+    return 0;
+  }
+  return rtf_short_control_scan(&scan, boundary, &evidence, true)
+      && !stats->exhausted && evidence.witnesses == 2 && !evidence.conflict
+      ? RESIDUAL_SHORT_CONTROL : 0;
+}
+
+// Advisory latent-style record evidence; never a validity or output rule.
+#define RESIDUAL_LATENT_RECORD 128u
+
+typedef struct RtfLatentGroup {
+  uint64_t record_start;
+  uint8_t controls, before, after;
+  bool star, text, latent, exceptions, bad;
+  bool name_before, second_name;
+} RtfLatentGroup;
+
+static inline uint8_t rtf_latent_property(
+    ResidualScan *scan, const uint8_t *word, uint64_t length);
+static inline uint32_t rtf_latent_record_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats);
+
+static inline uint8_t rtf_latent_property(
+    ResidualScan *scan, const uint8_t *word, uint64_t length) {
+  static const char *const names[] = {
+    "lsdpriority", "lsdunhideused", "lsdsemihidden", "lsdqformat", "lsdlocked"
+  };
+  for (uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (residual_equal(scan, word, length, names[i])) {
+      return (uint8_t)(1u << i);
+    }
+  }
+  return 0;
+}
+
+// Recognize only direct, flat exception records in a rooted latentstyles
+// destination. A second property cluster after literal name text is a search
+// hint, not proof of corruption: readers may tolerate noncanonical overrides.
+// Ambiguous name encodings and nested structure contribute no evidence.
+static inline uint32_t rtf_latent_record_query(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary,
+    ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || blocksize > RESIDUAL_MAX_EXTENT
+      || boundary == 0 || boundary >= extent || boundary % blocksize != 0
+      || budget->units_left == 0) {
+    return 0;
+  }
+  uint64_t right = extent - boundary;
+  if (right > blocksize) {
+    right = blocksize;
+  }
+  if (right > 512) {
+    right = 512;
+  }
+  const uint64_t stop = boundary + right;
+  ResidualScan scan = {data, stop, 0, budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  RtfLatentGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint64_t at = 0, depth = 0;
+  while (at < stop && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c >= 0x7f) {
+      if (c == 0x7f || depth == 0 || !rtf_optional_text_pair(&scan, &at)) {
+        return 0;
+      }
+      groups[depth - 1].bad = groups[depth - 1].text = true;
+      continue;
+    }
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      if (depth != 0) {
+        groups[depth - 1].bad = true;
+      }
+      groups[depth++] = (RtfLatentGroup){0};
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    RtfLatentGroup *g = &groups[depth - 1];
+    if (c == '}') {
+      if (--depth == 0) {
+        return 0;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (g->exceptions && c == ';') {
+        if (!g->bad && g->before == g->after
+            && (g->before & (g->before - 1)) != 0
+            && g->name_before && g->second_name
+            && g->record_start >= boundary - blocksize
+            && g->record_start < boundary && start > boundary
+            && !stats->exhausted) {
+          return RESIDUAL_LATENT_RECORD;
+        }
+        g->record_start = 0;
+        g->before = g->after = 0;
+        g->bad = g->name_before = g->second_name = g->text = false;
+      }
+      else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        g->text = true;
+        if (g->exceptions) {
+          if (c < 0x20 || c >= 0x7f || g->before == 0) {
+            g->bad = true;
+          }
+          if (g->after != 0) {
+            g->second_name = true;
+          }
+          else if (start < boundary) {
+            g->name_before = true;
+          }
+        }
+      }
+      continue;
+    }
+    if (at == stop) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*' && g->controls == 0 && !g->text && !g->star) {
+        g->star = true;
+      }
+      else {
+        g->bad = g->text = true;
+      }
+      if (!rtf_optional_escape(&scan, &at, next)) {
+        return 0;
+      }
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t n = 0;
+    while (at < stop && residual_alpha(next)) {
+      if (n == sizeof(word)) {
+        return 0;
+      }
+      word[n++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < stop && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (at == stop || (negative && !numbered)) {
+      return 0;
+    }
+    if (next == ' ') {
+      at++;
+    }
+    if (g->controls != UINT8_MAX) {
+      g->controls++;
+    }
+    if (depth == 1 && g->controls == 1
+        && (g->star || g->text || !numbered || negative || number != 1
+            || !residual_equal(&scan, word, n, "rtf"))) {
+      return 0;
+    }
+    if (residual_equal(&scan, word, n, "u")
+        || residual_equal(&scan, word, n, "bin")
+        || residual_equal(&scan, word, n, "pict")
+        || residual_equal(&scan, word, n, "objdata")
+        || residual_equal(&scan, word, n, "themedata")) {
+      return 0;
+    }
+    if (depth == 2 && g->controls == 1 && g->star && !g->text
+        && !numbered && !negative
+        && residual_equal(&scan, word, n, "latentstyles")) {
+      g->latent = true;
+    }
+    if (depth == 3 && groups[depth - 2].latent && g->controls == 1
+        && !g->star && !g->text && !numbered && !negative
+        && residual_equal(&scan, word, n, "lsdlockedexcept")) {
+      g->exceptions = true;
+      continue;
+    }
+    if (!g->exceptions) {
+      continue;
+    }
+    const uint8_t property = rtf_latent_property(&scan, word, n);
+    if (property == 0 || !numbered || negative
+        || (property == 1 ? number > 99 : number > 1)) {
+      g->bad = true;
+      continue;
+    }
+    if (g->text) {
+      if (!g->name_before || start < boundary || g->second_name
+          || (g->after & property) != 0) {
+        g->bad = true;
+      }
+      g->after |= property;
+    }
+    else {
+      if ((g->before & property) != 0 || at > boundary) {
+        g->bad = true;
+      }
+      if (g->before == 0) {
+        g->record_start = start;
+      }
+      g->before |= property;
+    }
+  }
+  return 0;
+}
+
+// Optional range evidence, not a validator or an RSID membership rule.
+#define RESIDUAL_RSID_RANGE 256u
+
+typedef struct RtfRsidGroup {
+  bool started, star, ignored, table;
+} RtfRsidGroup;
+
+static inline bool rtf_rsid_word(ResidualScan *scan,
+    const uint8_t *word, uint64_t length, bool table);
+static inline uint32_t rtf_rsid_range_query(const uint8_t *data,
+    uint64_t materialized, uint64_t extent, uint32_t blocksize,
+    uint64_t boundary, ResidualBudget *budget, ResidualStats *stats);
+
+static inline bool rtf_rsid_word(ResidualScan *scan,
+    const uint8_t *word, uint64_t length, bool table) {
+  if (table) {
+    return residual_equal(scan, word, length, "rsid");
+  }
+  static const char *const names[] = {
+    "insrsid", "delrsid", "charrsid", "sectrsid", "pararsid", "tblrsid", "rsidroot"
+  };
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (residual_equal(scan, word, length, names[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Scan the complete root before publishing a cue. Unsupported encodings,
+// Unicode fallback and binary/deep destinations cause abstention everywhere,
+// including after the candidate token. Numeric value, not digit count, matters.
+static inline uint32_t rtf_rsid_range_query(const uint8_t *data,
+    uint64_t materialized, uint64_t extent, uint32_t blocksize,
+    uint64_t boundary, ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || blocksize > RESIDUAL_MAX_EXTENT
+      || boundary == 0 || boundary >= extent || boundary % blocksize != 0
+      || budget->units_left == 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  // A numeric-token interior must have a digit on each side. Charge both
+  // necessary reads before checking; this filter never supplies evidence.
+  const uint8_t left = residual_byte(&scan, boundary - 1);
+  const uint8_t right = residual_byte(&scan, boundary);
+  if (stats->exhausted || !residual_digit(left) || !residual_digit(right)) {
+    return 0;
+  }
+  const char *magic = "{\\rtf1";
+  for (uint64_t i = 0; i < 6; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  RtfRsidGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint64_t at = 0, depth = 0;
+  bool closed = false, found = false, ansi = false, codepage = false;
+  while (at < extent && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (closed) {
+      if (c != 0 && c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+        return 0;
+      }
+      continue;
+    }
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      RtfRsidGroup child = {0};
+      if (depth) {
+        child.ignored = groups[depth - 1].ignored || groups[depth - 1].table;
+        groups[depth - 1].started = true;
+      }
+      groups[depth++] = child;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (!depth) {
+      return 0;
+    }
+    RtfRsidGroup *g = &groups[depth - 1];
+    if (c == '}') {
+      if (g->star) {
+        return 0;
+      }
+      closed = --depth == 0;
+      continue;
+    }
+    if (c != '\\') {
+      if (c >= 0x7f || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+        return 0;
+      }
+      if (c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+        if (g->star) {
+          return 0;
+        }
+        g->started = true;
+      }
+      continue;
+    }
+    if (at == extent) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*') {
+        if (g->started || g->star) {
+          return 0;
+        }
+        g->star = true;
+        at++;
+        continue;
+      }
+      if (g->star) {
+        return 0;
+      }
+      if (next == '\'') {
+        // The shared helper proves lexical neutrality, not an active encoding.
+        if (!ansi || !codepage || !rtf_optional_escape(&scan, &at, next)) {
+          return 0;
+        }
+      }
+      else if (next == '\\' || next == '{' || next == '}' || next == '~'
+          || next == '-' || next == '_' || next == '\r' || next == '\n') {
+        at++;
+      }
+      else {
+        return 0;
+      }
+      g->started = true;
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t count = 0;
+    while (at < extent && residual_alpha(next)) {
+      if (count == sizeof(word)) {
+        return 0;
+      }
+      word[count++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    const uint64_t digits = at;
+    uint64_t number = 0;
+    while (at < extent && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    const uint64_t end = at;
+    const bool numbered = end != digits;
+    if (negative && !numbered) {
+      return 0;
+    }
+    if (next == ' ' && at < extent) {
+      at++;
+    }
+    const bool table = residual_equal(&scan, word, count, "rsidtbl");
+    if (table && g->star && !g->started && depth == 2 && !g->ignored) {
+      g->table = true;
+    }
+    else if (g->star) {
+      g->ignored = true;
+    }
+    g->star = false;
+    if (residual_equal(&scan, word, count, "rtf")) {
+      if (start != 1 || !numbered || negative || number != 1) {
+        return 0;
+      }
+    }
+    if (residual_equal(&scan, word, count, "ansi")) {
+      if (depth != 1 || numbered) {
+        return 0;
+      }
+      ansi = true;
+    }
+    if (residual_equal(&scan, word, count, "ansicpg")) {
+      if (depth != 1 || !numbered || negative || number != 1252) {
+        return 0;
+      }
+      codepage = true;
+    }
+    if (residual_equal(&scan, word, count, "cpg")
+        && (!numbered || negative || number < 1250 || number > 1258)) {
+      return 0;
+    }
+    if (residual_equal(&scan, word, count, "fcharset")
+        || residual_equal(&scan, word, count, "cchs")) {
+      if (!numbered || negative || !(number == 0 || number == 1 || number == 2
+          || number == 161 || number == 162 || number == 163 || number == 177
+          || number == 178 || number == 186 || number == 204 || number == 238)) {
+        return 0;
+      }
+    }
+    static const char *const unsupported[] = {
+      "u", "bin", "pict", "objdata", "themedata", "dbch", "mac", "pc", "pca", "jis"
+    };
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+      if (residual_equal(&scan, word, count, unsupported[i])) {
+        return 0;
+      }
+    }
+    if (!g->started) {
+      // Unknown group-leading controls may name destinations. Do not infer
+      // their body semantics, even without the optional-destination marker.
+      static const char *const formatting[] = {
+        "rtf", "b", "i", "ul", "f", "plain", "pard", "rtlch", "ltrch", "loch", "hich"
+      };
+      bool known = g->table || rtf_rsid_word(&scan, word, count, false);
+      for (size_t i = 0; i < sizeof(formatting) / sizeof(formatting[0]); i++) {
+        known |= residual_equal(&scan, word, count, formatting[i]);
+      }
+      g->ignored |= !known;
+    }
+    g->started = true;
+    if (!g->ignored && numbered && digits < boundary && boundary < end
+        && rtf_rsid_word(&scan, word, count, g->table)
+        && number > (negative ? UINT64_C(2147483648) : UINT64_C(2147483647))) {
+      found = true;
+    }
+  }
+  return closed && ansi && codepage && found && !stats->exhausted ? RESIDUAL_RSID_RANGE : 0;
+}
+
+// Advisory repeated sibling-record context, not a style-validity rule.
+#define RESIDUAL_WRITER_CONTEXT 512u
+
+typedef struct RtfWriterGroup {
+  uint32_t start, sheet, uc;
+  bool fresh, ignored, payload, stylesheet, record, matched, terminated;
+} RtfWriterGroup;
+
+typedef struct RtfWriterEvidence {
+  RtfShortWord target[4], spelling;
+  uint32_t sheet, record;
+  uint8_t witnesses;
+  bool found, conflict;
+} RtfWriterEvidence;
+
+static inline bool rtf_writer_byte(ResidualScan *scan, uint64_t at, uint8_t *value);
+static inline bool rtf_writer_equal(ResidualScan *scan,
+    const RtfShortWord *left, const RtfShortWord *right);
+static inline bool rtf_writer_scan(ResidualScan *scan, uint64_t boundary,
+    RtfWriterEvidence *evidence, bool peers);
+static inline uint32_t rtf_writer_context_query(const uint8_t *data,
+    uint64_t materialized, uint64_t extent, uint32_t blocksize,
+    uint64_t boundary, ResidualBudget *budget, ResidualStats *stats);
+
+// Deliberately conservative prefix coverage, also applied inside opaque data.
+// A raw escaped-quote lookalike may abstain; it can never become syntax.
+//
+static inline bool rtf_writer_byte(ResidualScan *scan, uint64_t at, uint8_t *value) {
+  if (at >= scan->extent) {
+    return false;
+  }
+  const uint8_t c = residual_byte(scan, at);
+  if (scan->stats->exhausted || c >= 0x7f) {
+    return false;
+  }
+  if (c == '\'' && at != 0) {
+    const uint8_t previous = residual_byte(scan, at - 1);
+    if (scan->stats->exhausted || previous == '\\') {
+      return false;
+    }
+  }
+  *value = c;
+  return true;
+}
+
+// A name hash is never evidence. Compare bounded input bytes exactly.
+//
+static inline bool rtf_writer_equal(ResidualScan *scan,
+    const RtfShortWord *left, const RtfShortWord *right) {
+  return residual_charge(scan, false)
+      && left->length == right->length && left->numeric == right->numeric
+      && rtf_short_word_equal(scan, left, right, left->length);
+}
+
+// Scan from the root to the selected stylesheet's close. Only closed earlier
+// sibling records count; later body content is outside this prefix witness.
+//
+static inline bool rtf_writer_scan(ResidualScan *scan, uint64_t boundary,
+    RtfWriterEvidence *evidence, bool peers) {
+  RtfWriterGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  RtfShortWord window[4] = {{0}};
+  uint64_t at = 0, depth = 0, count = 0;
+  while (at < scan->extent && !scan->stats->exhausted) {
+    scan->stats->steps++;
+    const uint64_t start = at;
+    uint8_t c;
+    if (!rtf_writer_byte(scan, at++, &c)) {
+      return false;
+    }
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return false;
+      }
+      RtfWriterGroup child = {.start = (uint32_t)start, .uc = 1, .fresh = true};
+      if (depth != 0) {
+        RtfWriterGroup *parent = &groups[depth - 1];
+        child.ignored = parent->ignored;
+        child.payload = parent->payload;
+        child.uc = parent->uc;
+        child.sheet = parent->sheet;
+        parent->fresh = false;
+        parent->terminated = false;
+      }
+      groups[depth++] = child;
+      if (depth > scan->stats->max_depth) {
+        scan->stats->max_depth = depth;
+      }
+      count = 0;
+      continue;
+    }
+    if (depth == 0) {
+      return false;
+    }
+    RtfWriterGroup *group = &groups[depth - 1];
+    if (c == '}') {
+      if (group->record) {
+        if (!group->terminated) {
+          return false;
+        }
+        if (peers && group->matched && evidence->witnesses < 2) {
+          evidence->witnesses++;
+        }
+      }
+      if (group->stylesheet && evidence->found && group->start == evidence->sheet) {
+        return !scan->stats->exhausted;
+      }
+      count = 0;
+      if (--depth == 0) {
+        return false;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == 0 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+        return false;
+      }
+      if (c != ' ' && c != '\r' && c != '\n' && c != '\t') {
+        group->fresh = false;
+        group->terminated = c == ';';
+        count = 0;
+      }
+      continue;
+    }
+    uint8_t next;
+    if (!rtf_writer_byte(scan, at, &next)) {
+      return false;
+    }
+    group->terminated = false;
+    if (!residual_alpha(next)) {
+      count = 0;
+      if (next == '*') {
+        if (!group->fresh) {
+          return false;
+        }
+        group->ignored = true;
+      }
+      else {
+        group->fresh = false;
+      }
+      if (next < 0x20 && next != '\r' && next != '\n') {
+        return false;
+      }
+      at++;
+      continue;
+    }
+    uint8_t word[RESIDUAL_MAX_WORD];
+    uint64_t length = 0;
+    const uint64_t word_start = at;
+    while (residual_alpha(next)) {
+      if (length == sizeof(word) - 1) {
+        return false;
+      }
+      word[length++] = next;
+      if (!rtf_writer_byte(scan, ++at, &next)) {
+        return false;
+      }
+    }
+    const uint64_t end = at;
+    const bool negative = next == '-';
+    if (negative && !rtf_writer_byte(scan, ++at, &next)) {
+      return false;
+    }
+    bool numeric = false;
+    uint64_t number = 0, digits = 0;
+    while (residual_digit(next)) {
+      if (++digits > 20 || number > (UINT64_MAX - (next - '0')) / 10) {
+        return false;
+      }
+      numeric = true;
+      number = number * 10 + next - '0';
+      if (!rtf_writer_byte(scan, ++at, &next)) {
+        return false;
+      }
+    }
+    if (negative && !numeric) {
+      return false;
+    }
+    if (next == ' ') {
+      at++;
+    }
+    if (word[0] == 'u' && residual_equal(scan, word, length, "uc")) {
+      if (!numeric || negative || number > RESIDUAL_MAX_EXTENT) {
+        return false;
+      }
+      group->uc = (uint32_t)number;
+      group->fresh = false;
+      count = 0;
+      continue;
+    }
+    if (word[0] == 'u' && residual_equal(scan, word, length, "u")) {
+      if (!numeric || number > (negative ? UINT64_C(32768) : UINT64_C(65535))) {
+        return false;
+      }
+      for (uint64_t i = 0; i < group->uc; i++) {
+        if (!rtf_writer_byte(scan, at++, &next) || next < 0x20
+            || next == '{' || next == '}' || next == '\\') {
+          return false;
+        }
+      }
+      group->fresh = false;
+      count = 0;
+      continue;
+    }
+    if (word[0] == 'b' && residual_equal(scan, word, length, "bin")) {
+      if (!numeric || negative || number > scan->extent - at) {
+        return false;
+      }
+      for (uint64_t i = 0; i < number; i++) {
+        if (!rtf_writer_byte(scan, at++, &next)) {
+          return false;
+        }
+      }
+      group->fresh = false;
+      count = 0;
+      continue;
+    }
+    const bool payload = (word[0] == 'p' && residual_equal(scan, word, length, "pict"))
+        || (word[0] == 'o' && residual_equal(scan, word, length, "objdata"))
+        || (word[0] == 't' && residual_equal(scan, word, length, "themedata"));
+    group->payload |= payload;
+    if (depth == 1 && group->fresh && (start != 1 || !numeric || negative
+        || number != 1 || !residual_equal(scan, word, length, "rtf"))) {
+      return false;
+    }
+    if (depth == 2 && group->fresh && !group->ignored && !group->payload
+        && !numeric && residual_equal(scan, word, length, "stylesheet")) {
+      group->stylesheet = true;
+      group->sheet = group->start;
+    }
+    const bool definition = depth == 3 && groups[depth - 2].stylesheet
+        && group->fresh && !group->ignored && !group->payload && numeric
+        && residual_equal(scan, word, length, "s");
+    group->fresh = false;
+    if (definition) {
+      group->record = true;
+      count = 0;
+      continue;
+    }
+    if (!group->record || group->ignored || group->payload) {
+      count = 0;
+      continue;
+    }
+    const RtfShortWord token = {(uint32_t)word_start, (uint32_t)end,
+        group->start, (uint8_t)length, numeric};
+    if (count == 4) {
+      for (uint64_t i = 0; i < 3; i++) {
+        window[i] = window[i + 1];
+      }
+      count--;
+    }
+    window[count++] = token;
+    if (count != 4 || !window[2].numeric) {
+      continue;
+    }
+    const RtfShortWord *middle = &window[2];
+    if (!peers) {
+      if (middle->start - 1 < boundary && boundary <= middle->end) {
+        for (uint64_t i = 0; i < 4; i++) {
+          evidence->target[i] = window[i];
+        }
+        evidence->record = group->start;
+        evidence->sheet = group->sheet;
+        evidence->found = true;
+      }
+      continue;
+    }
+    if (!residual_charge(scan, false) || group->sheet != evidence->sheet
+        || group->start >= evidence->record) {
+      continue;
+    }
+    bool match = true;
+    for (uint64_t i = 0; i < 4 && match; i++) {
+      if (i != 2) {
+        match = rtf_writer_equal(scan, &window[i], &evidence->target[i]);
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    if (evidence->spelling.length == 0) {
+      evidence->spelling = *middle;
+    }
+    else if (!rtf_writer_equal(scan, middle, &evidence->spelling)) {
+      evidence->conflict = true;
+    }
+    group->matched = true;
+  }
+  return false;
+}
+
+// The two necessary seam reads cannot supply positive evidence. Both passes
+// retain one scan's local counter and the caller's remaining shared allowance.
+//
+static inline uint32_t rtf_writer_context_query(const uint8_t *data,
+    uint64_t materialized, uint64_t extent, uint32_t blocksize,
+    uint64_t boundary, ResidualBudget *budget, ResidualStats *stats) {
+  if (!data || !budget || !stats || stats->exhausted || budget->units_left == 0
+      || extent > materialized || extent > RESIDUAL_MAX_EXTENT || extent < 7
+      || blocksize == 0 || blocksize > RESIDUAL_MAX_EXTENT
+      || boundary == 0 || boundary >= extent || boundary % blocksize != 0) {
+    return 0;
+  }
+  ResidualScan scan = {data, extent, 0, budget, stats};
+  const uint8_t left = residual_byte(&scan, boundary - 1);
+  const uint8_t right = residual_byte(&scan, boundary);
+  if (stats->exhausted || !((left == '\\' && residual_alpha(right))
+      || (residual_alpha(left) && (residual_alpha(right)
+          || residual_digit(right) || right == '-')))) {
+    return 0;
+  }
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  RtfWriterEvidence evidence = {0};
+  if (!rtf_writer_scan(&scan, boundary, &evidence, false)
+      || !evidence.found || stats->exhausted) {
+    return 0;
+  }
+  return rtf_writer_scan(&scan, boundary, &evidence, true)
+      && evidence.witnesses == 2 && !evidence.conflict && !stats->exhausted
+      && !rtf_writer_equal(&scan, &evidence.target[2], &evidence.spelling)
+      && !stats->exhausted ? RESIDUAL_WRITER_CONTEXT : 0;
+}
+
+// Run the existing advisory sequence against the caller's remaining budget.
+// A hit requests search only; no query changes parser acceptance.
+//
+static inline uint32_t residual_cue_sequence(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t boundary, ResidualBudget *query,
+    ResidualStats *stats) {
+  const uint32_t old = residual_cue_query(data, materialized, extent,
+      blocksize, boundary, query, stats);
+  if (old != 0) {
+    return old;
+  }
+  const uint32_t font = rtf_font_record_query(data, materialized, extent,
+      blocksize, boundary, query, stats);
+  if (font != 0) {
+    return font;
+  }
+  const uint32_t joined = rtf_control_join_query(data, materialized, extent, blocksize,
+      boundary, query, stats);
+  if (joined != 0) {
+    return joined;
+  }
+  // Information destinations have fixed format-defined names, but legal
+  // extensions may share a prefix. This only requests bounded alternatives.
+  const uint32_t info = rtf_control_join_scan(data, materialized, extent,
+      blocksize, boundary, query, stats, true, NULL, true);
+  if (info != 0) {
+    return info;
+  }
+  const uint32_t table = rtf_table_row_query(data, materialized, extent,
+      blocksize, boundary, query, stats);
+  if (table != 0) {
+    return table;
+  }
+  const uint32_t short_control = rtf_short_control_query(
+      data, materialized, extent, blocksize, boundary, query, stats);
+  if (short_control != 0) {
+    return short_control;
+  }
+  const uint32_t latent = rtf_latent_record_query(
+      data, materialized, extent, blocksize, boundary, query, stats);
+  if (latent != 0) {
+    return latent;
+  }
+  return rtf_rsid_range_query(data, materialized, extent, blocksize,
+      boundary, query, stats);
+}
+
+// The persisted gap cursor advances after each finished gap. Pending searches
+// resume their existing work without this query. Consequently at most 128 new
+// queries occur in a completed pass, each charging at most 262144 units; no
+// aggregate counter or cue index is reset/reconstructed after a checkpoint.
+static inline uint32_t residual_cue_admission(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t gap, bool pending, bool already_eligible,
+    ResidualStats *stats) {
+  if (pending || already_eligible || gap == 0 || gap > RESIDUAL_MAX_QUERIES
+      || blocksize == 0 || gap > UINT64_MAX / blocksize) {
+    return 0;
+  }
+  ResidualBudget query = {1, RESIDUAL_QUERY_UNITS};
+  const uint32_t old = residual_cue_sequence(data, materialized, extent, blocksize,
+      gap * blocksize, &query, stats);
+  if (old != 0) {
+    return old;
+  }
+  return rtf_writer_context_query(data, materialized, extent, blocksize,
+      gap * blocksize, &query, stats);
+}
+
+// The late local batch cannot yield. Its existing positive PARTIAL barrier
+// persists all publications; a zero-output batch consumes or advances the
+// parent before any poll. Debit actual query work, without refilling the batch.
+//
+static inline bool rtf_reassembly_completed_local_cue(
+    const uint8_t *data, uint64_t materialized, uint64_t extent,
+    uint32_t blocksize, uint64_t gap, uint64_t *work) {
+  if (!work || *work >= RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT
+      || gap == 0 || gap > RESIDUAL_MAX_QUERIES || blocksize == 0
+      || gap > UINT64_MAX / blocksize || gap * blocksize >= extent) {
+    return false;
+  }
+  uint64_t allowance = RTF_REASSEMBLY_COMPLETION_BYTE_LIMIT - *work;
+  if (allowance > RESIDUAL_QUERY_UNITS) {
+    allowance = RESIDUAL_QUERY_UNITS;
+  }
+  // Reserve first, then refund untouched units after the bounded query.
+  *work += allowance;
+  ResidualBudget query = {1, allowance};
+  ResidualStats stats = {0};
+  const uint32_t cue = residual_cue_sequence(data, materialized, extent,
+      blocksize, gap * blocksize, &query, &stats);
+  *work -= query.units_left;
+  return cue != 0;
+}
+#endif
+
 // Search completed candidates without replaying cue preprocessing or earlier
 // seams after a checkpoint. One owned state spans all seams; only checkpoint
 // publication clones the cue index. Insertion searches retain their own ranks.
@@ -5020,13 +8653,26 @@ static inline bool rtf_reassembly_completed_search(
       right_length = scalpel_state.blocksize;
     }
     const uint8_t *data = (const uint8_t *)blockvector_get_data_pointer(parent);
+    uint64_t physical_right_length = 0;
+    const uint8_t *physical_right = gap + 1 == blocks && right >= 0
+        ? (const uint8_t *)filemirror_actual_block_data_pointer(
+            scalpel_state.filemirror, right, &physical_right_length) : NULL;
+    const bool tail_group_cue = physical_right
+        && rtf_completed_tail_group_cue(data, length, boundary,
+                                       physical_right, physical_right_length);
     const bool eligible = left >= 0 && left < INT64_MAX && right >= 0
-        && (left + 1 != right
+        && (left + 1 != right || tail_group_cue
             || rtf_completed_cues_query(state->completed, data,
                                          boundary, right_length));
 
-    if (pending || eligible) {
+    ResidualStats residual_stats = {0};
+    const uint32_t residual_cue = left >= 0 && left < INT64_MAX && right >= 0
+        ? residual_cue_admission(data, length, length, scalpel_state.blocksize,
+                                 gap, pending, eligible, &residual_stats) : 0;
+    if (pending || eligible || residual_cue) {
       if (!pending) {
+        state->complete_bytes = 0;
+        state->completed_child = (tail_group_cue || residual_cue != 0);
         state->progress.phase = RTF_SEARCH_NONE;
         state->progress.next_apparent = 0;
         state->insertion = calloc(1, sizeof(*state->insertion));
@@ -5034,13 +8680,16 @@ static inline bool rtf_reassembly_completed_search(
                                 "RTF completed insertion");
       }
       if (rtf_reassembly_insert_search(work, candidate, gap, NULL,
-                                      uuidp, uuidc, state, NULL, NULL)) {
+                                      uuidp, uuidc, state, NULL, NULL,
+                                      state->completed_child)) {
         rtf_free_carve_state((void **)&state);
         return true;
       }
       free(state->insertion);
       state->insertion = NULL;
     }
+    state->complete_bytes = 0;
+    state->completed_child = false;
     state->progress.phase = RTF_SEARCH_COMPLETED;
     state->progress.gap_slot = gap + 1;
     state->progress.next_apparent = 0;
@@ -5059,6 +8708,206 @@ static inline bool rtf_reassembly_completed_search(
   }
   rtf_free_carve_state((void **)&state);
   return false;
+}
+
+// Scratch state for a bounded prior-font-declaration witness.
+typedef struct {
+  bool table, ignored, star, numbered, started, ended, semicolon;
+  uint8_t name[64];
+  uint64_t length;
+} RtfStructureFontGroup;
+
+// Find a digit-spliced font word with an earlier completed declaration as a
+// witness. An optional inserted block must complete that same observed word.
+// Names are read from this candidate, never a dictionary or fixture identity.
+//
+static inline uint64_t rtf_structure_font_gap(const uint8_t *data,
+    uint64_t length, uint32_t blocksize, ResidualStats *stats,
+    const uint8_t *insert, uint64_t insert_length) {
+
+  if (!data || !stats || length < 7 || length > RESIDUAL_MAX_EXTENT
+      || blocksize == 0 || blocksize > length || length % blocksize != 0) {
+    return 0;
+  }
+  ResidualBudget budget = {1, RESIDUAL_QUERY_UNITS};
+  ResidualScan scan = {data, length, 0, &budget, stats};
+  const char *magic = "{\\rtf";
+  for (uint64_t i = 0; i < 5; i++) {
+    if (residual_byte(&scan, i) != (uint8_t)magic[i]) {
+      return 0;
+    }
+  }
+  stats->queries++;
+  RtfStructureFontGroup groups[RESIDUAL_MAX_DEPTH] = {{0}};
+  uint8_t prior[128][64] = {{0}};
+  uint64_t prior_length[128] = {0};
+  uint64_t depth = 0, names = 0, at = 0;
+  while (at < length && !stats->exhausted) {
+    stats->steps++;
+    const uint64_t start = at;
+    const uint8_t c = residual_byte(&scan, at++);
+    if (c == '{') {
+      if (depth == RESIDUAL_MAX_DEPTH) {
+        return 0;
+      }
+      RtfStructureFontGroup child = {0};
+      if (depth != 0) {
+        child.table = groups[depth - 1].table;
+        child.ignored = groups[depth - 1].ignored;
+      }
+      groups[depth++] = child;
+      if (depth > stats->max_depth) {
+        stats->max_depth = depth;
+      }
+      continue;
+    }
+    if (depth == 0) {
+      return 0;
+    }
+    RtfStructureFontGroup *g = &groups[depth - 1];
+    if (start != 0 && start % blocksize == 0 && residual_digit(c)
+        && g->table && g->numbered && !g->ignored
+        && g->started && !g->ended && g->length >= 4 && g->length < 64) {
+      for (uint64_t i = 0; i < names && !stats->exhausted; i++) {
+        if (prior_length[i] <= g->length) {
+          continue;
+        }
+        bool match = true;
+        for (uint64_t j = 0; j < g->length; j++) {
+          if (!residual_charge(&scan, false) || prior[i][j] != g->name[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match && insert) {
+          const uint64_t needed = prior_length[i] - g->length;
+          match = needed < insert_length;
+          for (uint64_t j = 0; match && j < needed; j++) {
+            match = residual_charge(&scan, false)
+                && insert[j] == prior[i][g->length + j];
+          }
+          if (match) {
+            match = !residual_alpha(insert[needed]);
+          }
+        }
+        if (match && !stats->exhausted) {
+          return start / blocksize;
+        }
+      }
+    }
+    if (c == '}') {
+      if (g->table && g->numbered && !g->ignored && g->semicolon
+          && g->length != 0 && g->length < 64) {
+        if (names == 128) {
+          return 0;
+        }
+        memcpy(prior[names], g->name, (size_t)g->length);
+        prior_length[names++] = g->length;
+      }
+      if (--depth == 0) {
+        return 0;
+      }
+      continue;
+    }
+    if (c != '\\') {
+      if (c == 0 || (c < 0x20 && c != '\t' && c != '\r' && c != '\n')) {
+        return 0;
+      }
+      if (g->table && g->numbered && !g->ignored) {
+        if (c == ';') {
+          g->semicolon = true;
+        }
+        if (!g->ended && residual_alpha(c)) {
+          if (g->length == sizeof(g->name)) {
+            return 0;
+          }
+          g->started = true;
+          g->name[g->length++] = c;
+        }
+        else if (g->started) {
+          g->ended = true;
+        }
+        else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+          g->ended = true;
+        }
+      }
+      continue;
+    }
+    if (g->started) {
+      g->ended = true;
+    }
+    if (at == length) {
+      return 0;
+    }
+    uint8_t next = residual_byte(&scan, at);
+    if (!residual_alpha(next)) {
+      if (next == '*') {
+        g->star = true;
+      }
+      const uint64_t escaped = next == '\'' ? 3 : 1;
+      if (escaped > length - at) {
+        return 0;
+      }
+      at += escaped;
+      continue;
+    }
+    uint8_t word[64];
+    uint64_t count = 0;
+    while (at < length && residual_alpha(next)) {
+      if (count == sizeof(word)) {
+        return 0;
+      }
+      word[count++] = next;
+      next = residual_byte(&scan, ++at);
+    }
+    const bool negative = next == '-';
+    if (negative) {
+      next = residual_byte(&scan, ++at);
+    }
+    bool numbered = false;
+    uint64_t number = 0;
+    while (at < length && residual_digit(next)) {
+      if (number > (UINT64_MAX - (next - '0')) / 10) {
+        return 0;
+      }
+      numbered = true;
+      number = number * 10 + next - '0';
+      next = residual_byte(&scan, ++at);
+    }
+    if (at < length && next == ' ') {
+      at++;
+    }
+    const bool table = residual_equal(&scan, word, count, "fonttbl");
+    if (g->star) {
+      g->ignored |= !table;
+      g->star = false;
+    }
+    if (table && !g->ignored) {
+      g->table = true;
+    }
+    if (residual_equal(&scan, word, count, "u")
+        || residual_equal(&scan, word, count, "bin")
+        || residual_equal(&scan, word, count, "pict")
+        || residual_equal(&scan, word, count, "objdata")
+        || residual_equal(&scan, word, count, "themedata")) {
+      return 0;
+    }
+    if (numbered && !negative && residual_equal(&scan, word, count, "f")) {
+      g->numbered = true;
+    }
+  }
+  return 0;
+}
+
+// Require the inserted block to repair the font word at this exact seam.
+//
+static inline bool rtf_structure_font_witness(const uint8_t *data,
+    uint64_t length, uint32_t blocksize, uint64_t gap,
+    const uint8_t *insert, uint64_t insert_length) {
+
+  ResidualStats stats = {0};
+  return insert && rtf_structure_font_gap(data, length, blocksize, &stats,
+      insert, insert_length) == gap;
 }
 
 // Extend RTF candidates with blocks that preserve the complete parsed prefix.
@@ -5352,6 +9201,11 @@ static inline void rtf_reassembly(ThreadWork *work,
     // prefix in the wrong order. This ranks alternatives, not file validity.
     if (!resumed_internal_search && adjacent_rejected
         && !current_summary.active_deep_payload && trial_slot > 1) {
+      ResidualStats font_stats = {0};
+      const uint64_t font_gap = rtf_structure_font_gap(
+          (const uint8_t *)blockvector_get_data_pointer(blockvector),
+          blockvector_get_data_length(blockvector), scalpel_state.blocksize,
+          &font_stats, NULL, 0);
       for (uint64_t gap_slot = 1; gap_slot < trial_slot; gap_slot++) {
         const uint8_t *stalled_data = (const uint8_t *)
             blockvector_get_data_pointer(blockvector);
@@ -5364,7 +9218,7 @@ static inline void rtf_reassembly(ThreadWork *work,
 
         if (rtf_reassembly_split_control_alternative(
                 stalled_data, boundary, stalled_data + boundary,
-                scalpel_state.blocksize)) {
+                scalpel_state.blocksize) || gap_slot == font_gap) {
           if (rtf_reassembly_write_inserted_hypotheses(
                   work, candidate, gap_slot, &candidate_advanced,
                   following_relocated_run, uuidp, uuidc)) {
@@ -5941,7 +9795,7 @@ static inline bool rtf_zip_repair_search(ThreadWork *work, CarveInfo **candidate
       inner.progress.gap_slot = repair->next;
       (*candidate)->b = context;
       const bool yielded = rtf_reassembly_insert_search(work, candidate,
-          repair->next, NULL, uuidp, uuidc, &inner, owner, original);
+          repair->next, NULL, uuidp, uuidc, &inner, owner, original, false);
       if (!*candidate) {
         // The kill queue destroyed the temporary vector with the candidate.
         free_blockvector(&original);
@@ -6212,6 +10066,24 @@ static inline bool rtf_zip_repair_read(RtfZipRepair **repair, FILE *fp) {
   return true;
 }
 
+// Byte extents and the child policy belong only to a live completed insertion.
+// Check block geometry explicitly before division, on both write and read.
+static inline bool rtf_byte_state_valid(const RtfCarveState *saved, bool insertion) {
+  if (!saved->completed) {
+    return saved->complete_bytes == 0 && !saved->completed_child;
+  }
+  if (saved->completed->blocksize == 0) {
+    return false;
+  }
+  if (!insertion) {
+    return saved->complete_bytes == 0 && !saved->completed_child;
+  }
+  return saved->insertion && (saved->complete_bytes == UINT64_MAX
+      || saved->complete_bytes / saved->completed->blocksize
+          + (saved->complete_bytes % saved->completed->blocksize != 0)
+             == saved->insertion->longest_complete);
+}
+
 // New envelopes carry the optional completed-cue scan alongside any pending
 // insertion. Read prior validator envelopes without inventing completed work.
 //
@@ -6225,7 +10097,8 @@ static inline bool rtf_serialize_carve_state(
     const RtfCarveState *saved = *state;
     const bool insertion = saved->progress.phase >= RTF_SEARCH_RANK
         && saved->progress.phase <= RTF_SEARCH_PARTIAL;
-    if (insertion != (saved->insertion != NULL)
+    if (!rtf_byte_state_valid(saved, insertion)
+        || insertion != (saved->insertion != NULL)
         || (insertion && saved->progress.gap_slot == 0)
         || (saved->completed && saved->block_scan_exhausted)
         || (saved->completed && !insertion
@@ -6234,11 +10107,13 @@ static inline bool rtf_serialize_carve_state(
       return false;
     }
     const uint32_t envelope[] = {
-      RTF_REPAIR_ENVELOPE_MAGIC, saved->block_scan_exhausted ? 1 : 0,
+      RTF_CHILD_ENVELOPE_MAGIC, saved->block_scan_exhausted ? 1 : 0,
       saved->completed ? 1 : 0, saved->repair ? 1 : 0
     };
     return (!saved->block_scan_exhausted || insertion)
         && fwrite(envelope, sizeof(envelope), 1, fp) == 1
+        && rtf_completed_cues_put_u64(fp, saved->complete_bytes)
+        && rtf_completed_cues_put_u64(fp, saved->completed_child ? 1 : 0)
         && fwrite(&saved->progress, sizeof(saved->progress), 1, fp) == 1
         && (!saved->insertion
             || fwrite(saved->insertion, sizeof(*saved->insertion), 1, fp) == 1)
@@ -6253,19 +10128,34 @@ static inline bool rtf_serialize_carve_state(
   uint32_t completed = 0;
   uint32_t repair = 0;
   bool read_ok = fread(&marker, sizeof(marker), 1, fp) == 1;
-  if (read_ok && (marker == RTF_REPAIR_ENVELOPE_MAGIC
+  if (read_ok && (marker == RTF_CHILD_ENVELOPE_MAGIC
+                 || marker == RTF_BYTE_ENVELOPE_MAGIC
+                 || marker == RTF_REPAIR_ENVELOPE_MAGIC
                  || marker == RTF_STATE_ENVELOPE_MAGIC
                  || marker == UINT32_C(0x52544632))) {
     uint32_t exhausted = 0;
     read_ok = fread(&exhausted, sizeof(exhausted), 1, fp) == 1
         && exhausted <= 1;
-    if (read_ok && (marker == RTF_STATE_ENVELOPE_MAGIC
+    if (read_ok && (marker == RTF_CHILD_ENVELOPE_MAGIC
+                    || marker == RTF_BYTE_ENVELOPE_MAGIC
+                    || marker == RTF_STATE_ENVELOPE_MAGIC
                     || marker == RTF_REPAIR_ENVELOPE_MAGIC)) {
       read_ok = fread(&completed, sizeof(completed), 1, fp) == 1
           && completed <= 1;
     }
-    if (read_ok && marker == RTF_REPAIR_ENVELOPE_MAGIC) {
+    if (read_ok && (marker == RTF_CHILD_ENVELOPE_MAGIC
+                    || marker == RTF_BYTE_ENVELOPE_MAGIC
+                    || marker == RTF_REPAIR_ENVELOPE_MAGIC)) {
       read_ok = fread(&repair, sizeof(repair), 1, fp) == 1 && repair <= 1;
+    }
+    if (read_ok && (marker == RTF_CHILD_ENVELOPE_MAGIC
+                    || marker == RTF_BYTE_ENVELOPE_MAGIC)) {
+      read_ok = rtf_completed_cues_get_u64(fp, &saved->complete_bytes);
+    }
+    if (read_ok && marker == RTF_CHILD_ENVELOPE_MAGIC) {
+      uint64_t policy = 0;
+      read_ok = rtf_completed_cues_get_u64(fp, &policy) && policy <= 1;
+      saved->completed_child = policy == 1;
     }
     read_ok = read_ok && fread(p, sizeof(*p), 1, fp) == 1;
     saved->block_scan_exhausted = exhausted != 0;
@@ -6316,6 +10206,18 @@ static inline bool rtf_serialize_carve_state(
     }
   }
   if (completed && !rtf_completed_cues_read(&saved->completed, fp)) {
+    rtf_free_carve_state((void **)&saved);
+    return false;
+  }
+  if (marker != RTF_CHILD_ENVELOPE_MAGIC
+      && marker != RTF_BYTE_ENVELOPE_MAGIC && completed && insertion) {
+    saved->complete_bytes = UINT64_MAX;
+  }
+  // V5 kept its scalar after gap advance. It is no longer relevant there.
+  if (marker == RTF_BYTE_ENVELOPE_MAGIC && completed && !insertion) {
+    saved->complete_bytes = 0;
+  }
+  if (!rtf_byte_state_valid(saved, insertion)) {
     rtf_free_carve_state((void **)&saved);
     return false;
   }

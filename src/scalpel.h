@@ -119,16 +119,19 @@
 // default block size--override with -q command line option.  In general, fragmented reassembly will
 // perform poorly for most file types if a small block sizes is used.
 #define SCALPEL_BLOCK_SIZE 512
+#define SCALPEL_MAX_BLOCK_SIZE UINT32_C(1048576)
 
 // controls how quickly gallop mode in fragmented reassembly increases the number of blocks added
 // per configuration.  If SCALPEL_GALLOP_FACTOR is zero, gallop mode is disabled.  This is only the
 // default value--it can be overridden with the -g command line option.
 #define SCALPEL_GALLOP_FACTOR 16
+#define SCALPEL_MAX_GALLOP_FACTOR UINT64_C(256)
 
 // maximum number of contiguous blocks to add per configuration in fragmented reassembly.  Has no
 // impact unless SCALPEL_GALLOP_FACTOR > 0.  This is only the default value--it can be overrided
 // with the -G command line option.
 #define SCALPEL_GALLOP_LIMIT 16384
+#define SCALPEL_MAX_GALLOP_LIMIT UINT64_C(65536)
 
 // size of single file mirror readahead buffer in bytes
 #define FILEMIRROR_BUFFER_SIZE 1000000000
@@ -231,7 +234,8 @@ typedef enum CarveInfoFlavor {
   NO_FLAVOR = 0,
   VALIDATED = 1,
   PROMISING = 2,
-  INPROGRESS = 3
+  INPROGRESS = 3,
+  UNALIGNED = 4
 } CarveInfoFlavor;
 
 #if !defined(SCALPEL3_EXTERNAL)
@@ -392,7 +396,7 @@ typedef enum SearchType {
 #define CHECKPOINT_SLOT_COUNT 2U
 #define CHECKPOINT_MANIFEST_FILE_COUNT 3U
 #define CHECKPOINT_MANIFEST_MUTABLE_FILE_COUNT 2U
-#define CHECKPOINT_FORMAT_VERSION 5U
+#define CHECKPOINT_FORMAT_VERSION 6U
 #define CHECKPOINT_MANIFEST_MAGIC "S3CPMAN3"
 #define CHECKPOINT_CURRENT_MAGIC "S3CPCUR3"
 #define CHECKPOINT_MAGIC_SIZE 8U
@@ -988,6 +992,11 @@ typedef struct ScalpelState {
   // lock optimization and checkpoint restart
   bool block_validation_complete;         // has block validation completed?              (C)
   bool contiguous_recovery_complete;      // has initial contiguous recovery completed?   (C)
+  bool mode_unaligned;                    // opt-in physically contiguous byte ranges    (C)
+  bool unaligned_complete;                // independent of normal contiguous recovery  (C)
+  uint32_t unaligned_type;                // next type in the unaligned pass              (C)
+  uint64_t unaligned_after;               // first unprocessed physical header byte      (C)
+  uint64_t unaligned_files;               // complete, non-covering publications          (C)
   bool F1_initiated;                      // F1 reassembly yet for current priority?      (C)
   bool F2_initiated;                      // F2 reassembly yet for current priority?      (C)
   int modico_requested;                   // -1 = auto, 0 = disabled, 1 = enabled         (C)
@@ -1027,6 +1036,7 @@ void delete_from_reassembly_queue(CarveInfo *c);
 
 // prototypes for visible common.c functions
 
+uint64_t scalpel_next_gallop(uint64_t current, uint64_t factor, uint64_t limit);
 bool checkpoint_modico_serialization(ScalpelState *state, FILE *fp,
                                      StateSerialization mode);
 char *scalpel_path_basename(const char *path);
@@ -1054,6 +1064,7 @@ bool checkpoint_slot_path(char *path, size_t path_size, const char *directory,
                           CheckpointComponent component, uint32_t slot, bool temporary);
 bool checkpoint_hash_file(const char *filepath, unsigned char hash[SHA256_DIGEST_LENGTH]);
 bool checkpoint_durable_close(FILE *fp);
+bool checkpoint_sync_directory(const char *directory);
 bool checkpoint_atomic_replace(const char *temporary_path, const char *final_path,
                                const char *directory);
 bool checkpoint_invalidate_slot(const char *directory, uint32_t slot);

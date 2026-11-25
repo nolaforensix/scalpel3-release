@@ -13,6 +13,7 @@ scalpel3 \- Recover contiguous or fragmented data from an image file
 [\fB-C\fR]
 [\fB-d\fR]
 [\fB-D\fR \fIdisposition:filetype[,filetype]...\fR]
+[\fB-E\fR]
 [\fB-e\fR \fI#\fR]
 [\fB-F\fR \fIsecs\fR]
 [\fB-g\fR \fI#\fR]
@@ -113,6 +114,20 @@ values supplied by MoDiCo are preserved and any remaining unclassified
 values default to valid.
 
 .TP
+.B -E
+Also recover complete, physically contiguous files whose headers begin inside a
+carving block. Default is off. Existing file and candidate validators must accept
+the complete file without fragmented reassembly; types requiring aligned block
+evidence may not produce unaligned outputs. This option may recover embedded
+files and increases the number of headers examined.
+.PP
+Outputs are written under \fIUNALIGNED/<type>\fR without covering or reserving
+source blocks. Each file has a \fI.BYTERANGE.txt\fR record containing its physical
+byte offset, length, block size and SHA-256, independently of \fB-b\fR. Normal
+aligned recovery follows this pass. The setting and progress are checkpointed;
+do not repeat \fB-E\fR with \fB-R\fR.
+
+.TP
 .BI -e " #"
 Override detected number of physical CPU cores. scalpel3 detects the number of
 physical CPU cores for determining thread pool sizes. On systems with
@@ -133,13 +148,13 @@ seconds. Shutdown waits for a safe checkpoint.
 
 .TP
 .BI -g " #"
-Set reassembly gallop factor. Accepts zero or a power of two; zero disables
-galloping. The default is 16.
+Set reassembly gallop factor. Accepts zero or a power of two through 256;
+zero disables galloping. The default is 16.
 
 .TP
 .BI -G " #"
-Set reassembly gallop limit in blocks. Accepts zero or a power of two and
-must be at least the gallop factor. The default is 16384.
+Set reassembly gallop limit in blocks. Accepts zero or a power of two through
+65536 and must be at least the gallop factor. The default is 16384.
 
 .TP
 .B -h
@@ -239,12 +254,13 @@ Turn on file type prioritization for fragmented file reassembly.  Default is off
 .B -P
 Write INPROGRESS files on every checkpoint.  The default is only to write
 INPROGRESS when requested via IPC (e.g., scalpel3\-ctl \-c).  This is
-primarily for debugging, as it adds substantial overhead.
+primarily for debugging, as it adds substantial overhead. Explicit
+\fB-P\fR enables this on restore; without it, the saved setting is retained.
 
 .TP
 .BI -q " clustersize"
 Specify block/cluster size. Default is 512 bytes. Must be between 512 and
-1073741824 bytes, inclusive, and a multiple of 512.
+1048576 bytes (1 MiB), inclusive, and a multiple of 512.
 
 .TP
 .B -R
@@ -253,7 +269,10 @@ Saved recovery settings are restored; do not repeat options such as
 \fB-q\fR, \fB-w\fR, \fB-y\fR, \fB-D\fR, \fB-U\fR, or \fB-z\fR.
 Thread counts, the execution provider, and checkpoint/stop intervals can
 be selected for the resumed run. Supply the image and blockmap filenames
-again and retain the executable that created the checkpoint.
+again, exactly as saved, and retain the executable that created the checkpoint.
+Explicit per-pool thread counts take precedence over \fB-e\fR, which overrides
+all remaining pools; otherwise each saved pool size is retained.
+The saved backtrace setting is applied before crash handlers are installed.
 
 .TP
 .BI -r " #"

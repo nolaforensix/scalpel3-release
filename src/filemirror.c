@@ -141,15 +141,24 @@ typedef struct BlockVector {
                                   // possible suitable block numbers for each block
   FileMirror *filemirror;         // associated file mirror
   uint64_t malloc_length;         // number of blocks accomodated by
-                                  // current memory allocation
+                                  // current mapping-array allocation
+  size_t data_capacity;           // allocated bytes in data; zero for mmap-only/deflated views
   bool ignore_reservations;       // if true, don't perform reservation operations
+  bool byte_view;                 // transient, header-relative physical view
+  bool byte_view_rejected;        // a validation hook requested remapping/extension
+  uint64_t byte_origin;
+  uint64_t byte_extent;
 } BlockVector;
+
+static _Thread_local BlockVector *byte_validation_view;
 
 // function prototypes for private FileMirror functions
 static BlockVector *sequential_read(FileMirror *state);
 static void *vector_write_thread(void *arg);
 static void read_vector(BlockVector *b);
 static void inflate_blockvector_no_IO(BlockVector *b);
+static size_t blockvector_storage_bytes(const BlockVector *b);
+static void resize_blockvector_data(BlockVector *b);
 static void blockvector_reserve_blocks(BlockVector *b, uint64_t start, uint64_t stop);
 static void blockvector_unreserve_blocks(BlockVector *b, uint64_t start, uint64_t stop);
 static void blockvector_init_choices(BlockVector *b, uint64_t index,
@@ -212,6 +221,10 @@ atomic_ullong random_write_wait;
 // set the logical byte extent represented by a blockvector
 void blockvector_set_data_length(BlockVector *b, uint64_t length) {
 
+  if (b->byte_view && length > b->byte_extent) {
+    b->byte_view_rejected = true;
+    length = b->byte_extent;
+  }
   b->length = length <= b->numblocks * b->filemirror->blocksize ? length : b->numblocks * b->filemirror->blocksize;
   b->non_peekahead_length = b->length;
 }
@@ -223,6 +236,11 @@ void blockvector_set_data_length(BlockVector *b, uint64_t length) {
 void blockvector_set_data_length_to_mapped_extent(BlockVector *b) {
 
   uint64_t length;
+
+  if (b && b->byte_view) {
+    blockvector_set_data_length(b, b->byte_extent);
+    return;
+  }
 
   if (! b) {
     handle_error(SCALPEL_ERROR_UNINITIALIZED_BLOCKVECTOR,
@@ -263,6 +281,9 @@ uint64_t blockvector_get_non_peekahead_data_length(BlockVector *b) {
 
 uint64_t blockvector_data_pointer_offset_to_actual_location(BlockVector *b, uint64_t offset) {
 
+  if (b->byte_view) {
+    return offset < b->byte_extent ? b->byte_origin + offset : UINT64_MAX;
+  }
   uint64_t block_index = offset / b->filemirror->blocksize;
   uint64_t offset_in_block = offset % b->filemirror->blocksize;
   int64_t actual_block = b->actual_blocknumber[block_index];
@@ -282,6 +303,12 @@ uint64_t blockvector_get_num_blocks(BlockVector *b) {
 // next inflation zero-fills the slot instead of reusing stale data.
 void blockvector_set_apparent_blocknumber(BlockVector *b, uint64_t index, int64_t blocknumber) {
 
+  if (b->byte_view) {
+    if (index >= b->numblocks || b->apparent_blocknumber[index] != blocknumber) {
+      b->byte_view_rejected = true;
+    }
+    return;
+  }
   b->apparent_blocknumber[index] = blocknumber;
   if (blocknumber < 0) {
     b->valid[index] = false;
@@ -292,6 +319,9 @@ void blockvector_set_apparent_blocknumber(BlockVector *b, uint64_t index, int64_
 
 // retrieve apparent blocknumber at specified index
 int64_t blockvector_get_apparent_blocknumber(BlockVector *b, uint64_t index) {
+  if (b->byte_view && index >= b->numblocks) {
+    return -1;
+  }
   return b->apparent_blocknumber[index];
 }
 
@@ -312,9 +342,30 @@ static void blockvector_set_actual_blocknumber(BlockVector *b, uint64_t index, i
 // retrieve actual blocknumber at specified index. Actual blocknumbers are only accurate after a
 // blockvector is normalized.
 int64_t blockvector_get_actual_blocknumber(BlockVector *b, uint64_t index) {
+  if (b->byte_view && index >= b->numblocks) {
+    return -1;
+  }
   return b->actual_blocknumber[index];
 }
 
+
+static size_t blockvector_storage_bytes(const BlockVector *b) {
+  if (b->malloc_length > SIZE_MAX / b->filemirror->blocksize) {
+    check_memory_allocation(NULL, __LINE__, __FILE__, "blockvector data capacity overflow");
+    return 0;
+  }
+  return (size_t)b->malloc_length * b->filemirror->blocksize;
+}
+
+static void resize_blockvector_data(BlockVector *b) {
+  size_t bytes = blockvector_storage_bytes(b);
+  if (bytes != b->data_capacity) {
+    char *data = realloc(b->data, bytes);
+    check_memory_allocation(data, __LINE__, __FILE__, "b->data");
+    b->data = data;
+    b->data_capacity = bytes;
+  }
+}
 
 // return pointer to the current inflated byte view for a blockvector. This is primarily an accessor:
 // it does not generally synchronize block number changes with byte storage. If both the mmap
@@ -323,6 +374,9 @@ int64_t blockvector_get_actual_blocknumber(BlockVector *b, uint64_t index) {
 // was never allocated (blocks were always read via the mmap fast path).
 char *blockvector_get_data_pointer(BlockVector *b) {
 
+  if (b->byte_view) {
+    return b->filemirror->mmap + b->byte_origin;
+  }
   if (b->seqdata) {
     const uint64_t blocksize = b->filemirror->blocksize;
     const int64_t first_actual = b->actual_blocknumber[0];
@@ -340,8 +394,7 @@ char *blockvector_get_data_pointer(BlockVector *b) {
     // A caller may extend the logical length through the short final image
     // block. Materialize that view so the requested zero padding is backed by
     // accessible memory rather than bytes beyond the mmap.
-    b->data = realloc(b->data, b->malloc_length * blocksize);
-    check_memory_allocation(b->data, __LINE__, __FILE__, "b->data");
+    resize_blockvector_data(b);
     memcpy(b->data, b->seqdata, available);
     memset(b->data + available, 0, capacity - available);
     b->seqdata = NULL;
@@ -403,6 +456,10 @@ void normalize_blockvector(BlockVector *b) {
 
   int64_t oldactual, newactual;
 
+  if (b && b->byte_view) {
+    return;
+  }
+
   if (scalpel_state.mode_verbose) {
     lock_fprintf(stdout, "Normalizing blockvector %p.\n", b);
   }
@@ -438,6 +495,13 @@ void normalize_blockvector(BlockVector *b) {
 void clone_blockvector(BlockVector *s, BlockVector **d, bool clone_choices) {
 
   uint64_t i;
+  if (s && s->byte_view) {
+    init_physical_byte_view(s->filemirror, d, s->byte_origin, s->byte_extent);
+    (*d)->byte_view_rejected = s->byte_view_rejected;
+    resize_blockvector(*d, s->numblocks);
+    blockvector_set_data_length(*d, s->length);
+    return;
+  }
   if (! s) {
     // fatal
     handle_error(SCALPEL_ERROR_UNINITIALIZED_BLOCKVECTOR, "clone_blockvector()", __LINE__, __FILE__);
@@ -493,7 +557,7 @@ void clone_blockvector(BlockVector *s, BlockVector **d, bool clone_choices) {
 // *not* allocated by this function, but is handled separately by inflate_blockvector().
 void init_blockvector(FileMirror *state, BlockVector **b, uint64_t num_blocks, bool disable_reservations) {
 
-  (*b) = malloc(sizeof(BlockVector));
+  (*b) = calloc(1, sizeof(BlockVector));
   check_memory_allocation(*b, __LINE__, __FILE__, "b");
 
   if (scalpel_state.mode_verbose) {
@@ -503,6 +567,10 @@ void init_blockvector(FileMirror *state, BlockVector **b, uint64_t num_blocks, b
   (*b)->filemirror = state;
   (*b)->numblocks = num_blocks;
   (*b)->ignore_reservations = ! scalpel_state.reservations || disable_reservations;
+  (*b)->byte_view = false;
+  (*b)->byte_view_rejected = false;
+  (*b)->byte_origin = 0;
+  (*b)->byte_extent = 0;
   (*b)->malloc_length = num_blocks + MALLOC_SLACK;
   (*b)->actual_blocknumber = malloc(sizeof(int64_t) * (*b)->malloc_length);
   check_memory_allocation((*b)->actual_blocknumber, __LINE__, __FILE__, "b");
@@ -527,6 +595,67 @@ void init_blockvector(FileMirror *state, BlockVector **b, uint64_t num_blocks, b
 }
 
 
+// Unlike a recovery candidate, this view borrows one physical range. Logical
+// slot starts may lie inside disk blocks; byte provenance uses origin + offset.
+void init_physical_byte_view(FileMirror *state, BlockVector **b,
+                             uint64_t start, uint64_t length) {
+  uint64_t available = 0;
+  const char *data = filemirror_physical_view(state, start, length, &available);
+  if (!data || available != length) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Invalid physical validation view", __LINE__, __FILE__);
+  }
+  const uint64_t slots = CEILDIV(length, state->blocksize);
+  init_blockvector(state, b, slots, true);
+  (*b)->byte_view = true;
+  (*b)->byte_origin = start;
+  (*b)->byte_extent = length;
+  (*b)->seqdata = (char *)data;
+  (*b)->length = length;
+  (*b)->non_peekahead_length = length;
+  for (uint64_t slot = 0; slot < slots; slot++) {
+    const uint64_t actual = start / state->blocksize + slot;
+    (*b)->actual_blocknumber[slot] = actual;
+    (*b)->apparent_blocknumber[slot] = filemirror_apparent_blocknumber(state, actual);
+    (*b)->valid[slot] = true;
+  }
+}
+
+
+bool blockvector_is_byte_view(const BlockVector *b) {
+  return b && b->byte_view;
+}
+
+
+bool blockvector_byte_view_unchanged(const BlockVector *b) {
+  return b && b->byte_view && !b->byte_view_rejected;
+}
+
+
+// Cached classifications describe whole physical blocks, not shifted logical
+// windows. A hook consulting them cannot establish a complete -E verdict.
+void filemirror_begin_byte_validation(BlockVector *b) {
+  if (!blockvector_is_byte_view(b) || byte_validation_view) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Invalid byte validation scope", __LINE__, __FILE__);
+  }
+  byte_validation_view = b;
+}
+
+
+void filemirror_end_byte_validation(BlockVector *b) {
+  if (byte_validation_view != b) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Unbalanced byte validation scope", __LINE__, __FILE__);
+  }
+  byte_validation_view = NULL;
+}
+
+
+void filemirror_note_block_evidence(void) {
+  if (byte_validation_view) {
+    byte_validation_view->byte_view_rejected = true;
+  }
+}
+
+
 // GGRIII: THESE FUNCTIONS MUST NOT BE USED EXCEPT WHEN ALL THREADS ARE IDLE:
 
 
@@ -535,6 +664,9 @@ void init_blockvector(FileMirror *state, BlockVector **b, uint64_t num_blocks, b
 // size and contents of 'e' are adjusted to match 'b'.
 void init_essential_blockvector(BlockVector *b, EssentialBlockVector **e) {
 
+  if (b->byte_view) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Transient byte view cannot enter recovery state", __LINE__, __FILE__);
+  }
   if (! *e) {
     (*e) = malloc(sizeof(EssentialBlockVector));
     check_memory_allocation(*e, __LINE__, __FILE__, "e");
@@ -761,6 +893,16 @@ void resize_blockvector(BlockVector *b, uint64_t num_blocks) {
   uint64_t i;
   bool need_realloc = false;
 
+  if (b->byte_view) {
+    if (num_blocks > CEILDIV(b->byte_extent, b->filemirror->blocksize)) {
+      b->byte_view_rejected = true;
+      return;
+    }
+    b->numblocks = num_blocks;
+    blockvector_set_data_length(b, b->length);
+    return;
+  }
+
   if (scalpel_state.mode_verbose) {
     lock_fprintf(stdout, "Resizing blockvector %p from %" PRIu64 " to %" PRIu64 " blocks, original length = %" PRIu64 ".\n", b,
                  b->numblocks, num_blocks, b->length);
@@ -797,12 +939,15 @@ void resize_blockvector(BlockVector *b, uint64_t num_blocks) {
     b->valid = NULL;
     free(b->data);
     b->data = NULL;
+    b->data_capacity = 0;
     b->seqdata = NULL;
     blockvector_free_all_choices(b);
     b->malloc_length = 0;
   }
   else {
-    if (num_blocks >= b->malloc_length || num_blocks + MALLOC_SLACK < b->numblocks) {
+    if (num_blocks >= b->malloc_length
+        || (num_blocks < b->malloc_length
+            && b->malloc_length - num_blocks > 2 * MALLOC_SLACK)) {
       b->malloc_length = num_blocks + MALLOC_SLACK;
       need_realloc = true;
     }
@@ -816,6 +961,12 @@ void resize_blockvector(BlockVector *b, uint64_t num_blocks) {
 
       b->valid = realloc(b->valid, sizeof(bool) * b->malloc_length);
       check_memory_allocation(b->valid, __LINE__, __FILE__, "b");
+
+      // Reclaim excess byte storage without materializing a fast-path/deflated view.
+      // Growing slots alone must not allocate bytes before inflation needs them.
+      if (b->data && blockvector_storage_bytes(b) < b->data_capacity) {
+        resize_blockvector_data(b);
+      }
 
       if (b->choices) {
         b->choices = (roaring64_bitmap_t **)realloc(b->choices, sizeof(roaring64_bitmap_t *) * b->malloc_length);
@@ -864,7 +1015,7 @@ void init_contiguous_blockvector(FileMirror *state, BlockVector **b, int64_t sta
 
   uint64_t i;
 
-  (*b) = malloc(sizeof(BlockVector));
+  (*b) = calloc(1, sizeof(BlockVector));
   check_memory_allocation(*b, __LINE__, __FILE__, "b");
 
   if (scalpel_state.mode_verbose) {
@@ -973,6 +1124,7 @@ static void inflate_blockvector_no_IO(BlockVector *b) {
     // fast read and no data allocation if all actual blocknumbers are consecutive
     free(b->data);
     b->data = NULL;
+    b->data_capacity = 0;
 
     // set seqdata to allow fast reads against mmap()-ed image file
     b->seqdata = b->filemirror->mmap + b->actual_blocknumber[0] * b->filemirror->blocksize;
@@ -986,8 +1138,7 @@ static void inflate_blockvector_no_IO(BlockVector *b) {
 
     // actual blocks are disjoint, regular reads based on memcpy() will be used, so need b->data
     b->seqdata = NULL;
-    b->data = realloc(b->data, b->malloc_length * b->filemirror->blocksize);
-    check_memory_allocation(b->data, __LINE__, __FILE__, "b->data");
+    resize_blockvector_data(b);
 
     // Entering slow mode with a fresh buffer means existing valid[] bits
     // are no longer trustworthy for b->data contents. If they remain set,
@@ -1011,6 +1162,9 @@ static void inflate_blockvector_no_IO(BlockVector *b) {
 // blockvector. Logical length is unchanged.
 void inflate_blockvector(BlockVector *b) {
 
+  if (b && b->byte_view) {
+    return;
+  }
   if (scalpel_state.mode_verbose) {
     lock_fprintf(stdout, "Inflating blockvector %p.\n", b);
   }
@@ -1046,6 +1200,11 @@ void inflate_blockvector(BlockVector *b) {
 // This function places a reservation on the actual blocknumber at index
 // apparentindex.
 uint64_t inflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex) {
+
+  if (b->byte_view) {
+    b->byte_view_rejected = true;
+    return b->length;
+  }
 
   uint64_t i;
   uint64_t start;
@@ -1097,6 +1256,7 @@ uint64_t inflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex
       // "slow mode" to "fast mode" transition
       free(b->data);
       b->data = NULL;
+      b->data_capacity = 0;
     }
 
     // all blocks are valid
@@ -1107,8 +1267,7 @@ uint64_t inflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex
   }
   else {
     bool data_was_null = (b->data == NULL);
-    b->data = realloc(b->data, b->malloc_length * b->filemirror->blocksize);
-    check_memory_allocation(b->data, __LINE__, __FILE__, "b->data");
+    resize_blockvector_data(b);
     mem_pretouch_write(b->data + apparentindex * b->filemirror->blocksize, b->filemirror->blocksize);
 
     if (!was_consecutive && !data_was_null) {
@@ -1142,6 +1301,11 @@ uint64_t inflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex
 // block invalid, destroying the corresponding block numbers, and restoring the previous length. The
 // block's reservation is also revoked.
 void deflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex, uint64_t oldlength) {
+
+  if (b->byte_view) {
+    b->byte_view_rejected = true;
+    return;
+  }
   // reverse the other changes
   b->valid[apparentindex] = false;
   blockvector_set_actual_blocknumber(b, apparentindex, -1);
@@ -1157,12 +1321,17 @@ void deflate_blockvector_single_block(BlockVector *b, uint64_t apparentindex, ui
     b->seqdata = NULL;
     free(b->data);
     b->data = NULL;
+    b->data_capacity = 0;
   }
 }
 
 
 // deallocate resident data storage without changing the logical blockvector extent.
 void deflate_blockvector(BlockVector *b) {
+
+  if (b && b->byte_view) {
+    return;
+  }
 
   if (! b) {
     // fatal
@@ -1180,6 +1349,7 @@ void deflate_blockvector(BlockVector *b) {
   }
 
   b->data = NULL;
+  b->data_capacity = 0;
   b->seqdata = NULL;
 
   if (scalpel_state.mode_verbose) {
@@ -1297,6 +1467,11 @@ int64_t blockvector_get_choice(BlockVector *b, uint64_t index, int64_t apparentb
   bool in_bitmap, selectable;
 
   *blocks_evaluated = 0;
+
+  if (b->byte_view) {
+    b->byte_view_rejected = true;
+    return -1;
+  }
 
   if (b->filemirror->apparent_blocks == 0) {
     return -1;
@@ -1547,7 +1722,7 @@ FilePublicationReservation filemirror_reserve_output(const char *pathname,
 
   if (! pathname || ! staging_pathname
       || (flavor != VALIDATED && flavor != PROMISING
-          && flavor != INPROGRESS)) {
+          && flavor != INPROGRESS && flavor != UNALIGNED)) {
     errno = EINVAL;
     return FILE_PUBLICATION_ERROR;
   }
@@ -1619,6 +1794,9 @@ void write_blockvector(BlockVector *b, char *pathname, char *staging_pathname,
                        char *blockvector_pathname, CarveInfoFlavor flavor,
                        bool update_blockmap) {
 
+  if (b && b->byte_view) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Transient byte view cannot enter the block writer", __LINE__, __FILE__);
+  }
   int free_vector_thread = -1;
   uint32_t i;
 
@@ -1734,6 +1912,8 @@ static const char *file_publication_flavor_name(CarveInfoFlavor flavor) {
     return "promising";
   case INPROGRESS:
     return "inprogress";
+  case UNALIGNED:
+    return "unaligned";
   default:
     return "unknown";
   }
@@ -1893,6 +2073,8 @@ static int write_file_optimized(const char *pathname, void *data, size_t length)
   return ret;
 }
 
+
+#include "unaligned_output.h"
 
 // vector write thread provides asynchronous I/O
 static void *vector_write_thread(void *arg) {
@@ -2163,7 +2345,7 @@ static BlockVector *sequential_read(FileMirror *state) {
   // because readahead blockvectors have to include extra "peekahead" data, init_blockvector() is
   // bypassed and the functionality is essentially replicated here, with minor changes.
 
-  b = malloc(sizeof(BlockVector));
+  b = calloc(1, sizeof(BlockVector));
   check_memory_allocation(b, __LINE__, __FILE__, "b");
 
   b->filemirror = state;
@@ -2242,7 +2424,8 @@ static BlockVector *sequential_read(FileMirror *state) {
     }
     else {
       // data is not contiguous, fall back to memcpy() from mmap()-ed file data
-      b->data = calloc(b->malloc_length * b->filemirror->blocksize, sizeof(char));
+      b->data_capacity = blockvector_storage_bytes(b);
+      b->data = calloc(b->data_capacity, sizeof(char));
       check_memory_allocation(b->data, __LINE__, __FILE__, "b->data");
 
       i = 0;
@@ -3198,6 +3381,10 @@ void filemirror_update_blockmap(FileMirror *state, BlockVector *b) {
 
   uint64_t i;
 
+  if (b->byte_view) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Transient byte view cannot cover source blocks", __LINE__, __FILE__);
+  }
+
   MUTEX_ERROR_CHECK(pthread_mutex_lock(&state->update_blockmap), __LINE__, __FILE__);
 
   if (scalpel_state.mode_verbose) {
@@ -3269,6 +3456,7 @@ bool filemirror_actual_block_covered(FileMirror *state, int64_t actualblocknumbe
 // THIS FUNCTION IS THREAD-SAFE.
 bool filemirror_actual_block_is_zero(FileMirror *state, int64_t actualblocknumber) {
 
+  filemirror_note_block_evidence();
   return is_zero_block(state->blockmap, actualblocknumber);
 }
 
@@ -3276,6 +3464,7 @@ bool filemirror_actual_block_is_zero(FileMirror *state, int64_t actualblocknumbe
 char *filemirror_actual_block_data_pointer(FileMirror *state,
                                            int64_t actualblocknumber,
                                            uint64_t *length) {
+  filemirror_note_block_evidence();
   uint64_t start;
   uint64_t n;
 
@@ -3311,6 +3500,7 @@ char *filemirror_actual_block_data_pointer(FileMirror *state,
 // THIS FUNCTION IS THREAD-SAFE.
 int64_t filemirror_actual_block_reserved(FileMirror *state, int64_t actualblocknumber) {
 
+  filemirror_note_block_evidence();
   return is_block_reserved(state->blockmap, actualblocknumber);
 }
 
@@ -3320,6 +3510,7 @@ int64_t filemirror_actual_block_reserved(FileMirror *state, int64_t actualblockn
 // THIS FUNCTION IS THREAD-SAFE.
 uint64_t filemirror_actual_block_reference_count(FileMirror *state, int64_t actualblocknumber) {
 
+  filemirror_note_block_evidence();
   return get_reference_count(state->blockmap, actualblocknumber);
 }
 
@@ -3573,6 +3764,7 @@ void filemirror_wait_for_vector_operations(FileMirror *state) {
 // component of a file of type 'filetype'. For non-exemplar blocks, the value associated with the
 // block's exemplar is returned.
 BlockValidationDecision filemirror_get_blocktype(FileMirror *state, int64_t actualblocknumber, uint32_t filetype) {
+  filemirror_note_block_evidence();
   // need a lock to touch state->blocktype unless block validation is complete, because of the
   // realloc() call in filemirror_add_blocktype_slot().
   bool locked = false;
@@ -3602,6 +3794,10 @@ BlockValidationDecision filemirror_get_blocktype(FileMirror *state, int64_t actu
 // This is an optimization to allow access to block types without holding a lock in
 // filemirror_get_blocktype().
 void filemirror_set_blocktype(FileMirror *state, int64_t actualblocknumber, uint32_t filetype, BlockValidationDecision blocktype) {
+  if (byte_validation_view) {
+    filemirror_note_block_evidence();
+    return;
+  }
   // need a lock to touch state->blocktype because of the realloc in filemirror_add_blocktype_slot()
   MUTEX_ERROR_CHECK(pthread_mutex_lock(&state->blocktype_lock), __LINE__, __FILE__);
 
@@ -3620,6 +3816,10 @@ void filemirror_set_blocktype(FileMirror *state, int64_t actualblocknumber, uint
 // THIS FUNCTION MUST NOT BE CALLED AFTER scalpel_state->block_validation_complete BECOMES true!
 void filemirror_set_blocktype_batch(FileMirror *state, int64_t actualblocknumber,
                                     const BlocktypeAssignment *assignments, uint32_t count) {
+  if (byte_validation_view) {
+    filemirror_note_block_evidence();
+    return;
+  }
   if (count == 0) {
     return;
   }
@@ -3640,6 +3840,7 @@ void filemirror_set_blocktype_batch(FileMirror *state, int64_t actualblocknumber
 bool filemirror_copy_blocktype_column(FileMirror *state, uint32_t filetype,
                                       unsigned char *column, uint64_t count) {
 
+  filemirror_note_block_evidence();
   if (! state || ! column || filetype >= scalpel_state.num_specs
       || count != state->blockmap->numblocks || count > SIZE_MAX) {
     return false;
@@ -3740,6 +3941,7 @@ void filemirror_add_blocktype_slot(FileMirror *state) {
 // wrapper for get_exemplar() which supplies an appropriate blockmap
 int64_t filemirror_get_exemplar(FileMirror *state, int64_t actualblocknumber) {
 
+  filemirror_note_block_evidence();
   return get_exemplar(state->blockmap, actualblocknumber);
 }
 
@@ -3971,6 +4173,9 @@ void seq_read_blockvector(FileMirror *state, BlockVector **b, FILE *fp) {
 // THIS FUNCTION IS NOT THREAD-SAFE.
 void seq_write_blockvector(BlockVector *b, FILE *fp) {
 
+  if (b->byte_view) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT, "Transient byte view cannot be checkpointed", __LINE__, __FILE__);
+  }
   int64_t i;
   char *serialized_bitmap;
   size_t serialized_length;
@@ -4110,6 +4315,7 @@ static void mem_pretouch_write(void *p, size_t n) {
 bool get_apparent_block_bytes(FileMirror *state, int64_t apparentblocknumber,
                               uint64_t offset, uint32_t count, unsigned char *out) {
 
+  filemirror_note_block_evidence();
   if (apparentblocknumber < 0
       || (uint64_t)apparentblocknumber >= state->apparent_blocks) {
     return false;
@@ -4127,8 +4333,44 @@ bool get_apparent_block_bytes(FileMirror *state, int64_t apparentblocknumber,
 }
 
 
+// Borrow consecutive image bytes without reserving, covering or lazily updating
+// duplicate-block coverage. The caller must recheck eligibility before adoption.
+const char *filemirror_physical_view(FileMirror *state, uint64_t start,
+                                     uint64_t maximum, uint64_t *length) {
+  if (!length) {
+    return NULL;
+  }
+  *length = 0;
+  if (!state || !state->blockmap || !state->mmap || !state->blocksize
+      || !maximum || start >= state->filesize) {
+    return NULL;
+  }
+  uint64_t available = state->filesize - start;
+  if (available > maximum) {
+    available = maximum;
+  }
+  const uint64_t first = start / state->blocksize;
+  const uint64_t last = (start + available - 1) / state->blocksize;
+  Blockmap *map = state->blockmap;
+  for (uint64_t block = first; block <= last; block++) {
+    bool covered = block < map->start_block || block > map->end_block
+        || is_bit_set(map->coveragemap, block)
+        || (is_bit_set(map->dedupmap, block)
+            && !is_bit_set(map->exemplarmap, block)
+            && get_reference_count(map, block) == 0);
+    if (covered) {
+      available = block == first ? 0 : block * state->blocksize - start;
+      break;
+    }
+  }
+  *length = available;
+  return available ? state->mmap + start : NULL;
+}
+
+
 unsigned char *get_apparent_block_data(FileMirror *state, int64_t apparentblocknumber) {
 
+  filemirror_note_block_evidence();
   unsigned char *block_copy = calloc(state->blockmap->blocksize, 1);
   check_memory_allocation(block_copy, __LINE__, __FILE__, "block_copy");
 

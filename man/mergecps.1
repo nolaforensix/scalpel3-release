@@ -21,6 +21,10 @@ block size, file type mapping, and block validation dispositions. The stored
 blockmap pathname must still be readable. Use runs with compatible recovery
 settings; settings not explicitly merged are taken from the first input.
 .PP
+Both inputs must agree on \fB-E\fR. If enabled, both unaligned recovery passes
+must be complete before merging. Their existing byte-range outputs remain in
+the original output directories; this command does not copy them.
+.PP
 Each input checkpoint directory must contain the persistent
 \fIblockclassification.dat\fR created when block validation completed.
 For each input, \fBmergecps\fR verifies the published checkpoint slot and

@@ -131,6 +131,15 @@ bool write_essential_blockvector(EssentialBlockVector *blockvector, FILE *fp);
 // A contiguous blockvector starts with the full byte extent of its slots.
 void init_contiguous_blockvector(FileMirror *state, BlockVector **b,
                                  int64_t start, int64_t stop, bool disable_reservations);
+// Temporary header-relative view for complete validation only. It cannot be
+// remapped, covered, queued for output or serialized as a recovery candidate.
+void init_physical_byte_view(FileMirror *state, BlockVector **b,
+                             uint64_t start, uint64_t length);
+bool blockvector_is_byte_view(const BlockVector *b);
+bool blockvector_byte_view_unchanged(const BlockVector *b);
+void filemirror_begin_byte_validation(BlockVector *b);
+void filemirror_end_byte_validation(BlockVector *b);
+void filemirror_note_block_evidence(void);
 // The data length is the logical byte extent represented by a blockvector. It
 // is independent of whether the corresponding bytes are currently resident.
 void blockvector_set_data_length(BlockVector *b, uint64_t length);
@@ -143,8 +152,22 @@ uint64_t blockvector_get_num_blocks(BlockVector *b);
 void blockvector_set_apparent_blocknumber(BlockVector *b, uint64_t index, int64_t blocknumber);
 int64_t blockvector_get_apparent_blocknumber(BlockVector *b, uint64_t index);
 int64_t blockvector_get_actual_blocknumber(BlockVector *b, uint64_t index);
+// Borrowed bytes, valid only within the current logical length. Do not retain this
+// address across resize, inflation, deflation, cloning or other storage-changing
+// operations, including switches to/from the mmap fast path. Save offsets instead,
+// then reacquire the pointer and check the length before accessing those offsets.
 char *blockvector_get_data_pointer(BlockVector *b);
 void blockvector_get_output_snapshot(BlockVector *b, OutputSnapshot *snapshot);
+// Borrow an immutable physical byte range, stopping at coverage/window/image bounds.
+// No blockvector, reservations, or block-classification veto is involved.
+const char *filemirror_physical_view(FileMirror *state, uint64_t start,
+                                     uint64_t maximum, uint64_t *length);
+// Synchronous non-covering publication; mandatory provenance is committed first.
+// Existing outputs must match both bytes and provenance, not merely the pathname.
+bool filemirror_write_unaligned(FileMirror *state, uint64_t start, uint64_t length,
+                                const char *pathname);
+bool filemirror_reuse_unaligned(FileMirror *state, uint64_t start, uint64_t maximum,
+                                const char *pathname, uint64_t *length);
 uint64_t blockvector_data_pointer_offset_to_actual_location(BlockVector *b, uint64_t offset);
 void normalize_blockvector(BlockVector *b);
 void free_blockvector(BlockVector **b);
@@ -278,6 +301,9 @@ bool filemirror_serialize_blockclassification_data(FileMirror *state,
                                                    StateSerialization mode,
                                                    char *filename);
 unsigned char *get_apparent_block_data(FileMirror *state, int64_t apparentblocknumber);
+// Borrow immutable physical bytes, stopping at coverage or carve-window bounds.
+const char *filemirror_physical_view(FileMirror *state, uint64_t start,
+                                     uint64_t maximum, uint64_t *length);
 bool get_apparent_block_bytes(FileMirror *state, int64_t apparentblocknumber,
                               uint64_t offset, uint32_t count, unsigned char *out);
 

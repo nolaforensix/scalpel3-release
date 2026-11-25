@@ -1716,6 +1716,7 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
   PCRE2_SIZE erroffset;            // offset of error in regular expression compilation
   char errmsg[MAX_STRING_LENGTH];  // scratch for err msg generation
   char imgpath[PATH_MAX];          // sanity check for image file name
+  char mappath[PATH_MAX];          // sanity check for blockmap file name
   unsigned char sha256[32];        // used to detect version mismatch for scalpel executable
   size_t (*fb)(void *ptr, size_t size, size_t nitems,
                FILE *stream) = mode == SERIALIZE ? (size_t (*)(void *ptr, size_t size, size_t nitems, FILE *stream))fwrite
@@ -1756,6 +1757,10 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 
+  if (mode == DESERIALIZE && ! memchr(imgpath, '\0', sizeof(imgpath))) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, "Unterminated checkpoint image pathname",
+                 __LINE__, __FILE__);
+  }
   if (mode == DESERIALIZE && strncmp(imgpath, scalpel_state.image_pathname, PATH_MAX)) {
     // fatal
     char errmsg[MAX_STRING_LENGTH];
@@ -1767,10 +1772,22 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
     handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, errmsg, __LINE__, __FILE__);
   }
 
-  if (fb(scalpel_state.blockmap_pathname, 1, PATH_MAX, fp) != PATH_MAX) {
+  if (fb(mode == SERIALIZE ? scalpel_state.blockmap_pathname : mappath,
+         1, PATH_MAX, fp) != PATH_MAX) {
     // fatal
     perror("scalpel_state blockmapfile_ pathname");
     handle_error(SCALPEL_ERROR_CHECKPOINT, NULL, __LINE__, __FILE__);
+  }
+
+  if (mode == DESERIALIZE && ! memchr(mappath, '\0', sizeof(mappath))) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, "Unterminated checkpoint blockmap pathname",
+                 __LINE__, __FILE__);
+  }
+  if (mode == DESERIALIZE && strcmp(mappath, scalpel_state.blockmap_pathname)) {
+    snprintf(errmsg, sizeof(errmsg),
+             "Specified blockmap filename \"%s\" doesn't match checkpointed\nfilename \"%s\"",
+             scalpel_state.blockmap_pathname, mappath);
+    handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, errmsg, __LINE__, __FILE__);
   }
 
 #pragma GCC diagnostic pop
@@ -1779,6 +1796,13 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
     // fatal
     perror("scalpel state blocksize");
     handle_error(SCALPEL_ERROR_CHECKPOINT, NULL, __LINE__, __FILE__);
+  }
+
+  if (mode == DESERIALIZE && (scalpel_state.blocksize < 512
+      || scalpel_state.blocksize > SCALPEL_MAX_BLOCK_SIZE
+      || scalpel_state.blocksize % 512)) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, "Checkpoint blocksize is outside supported limits",
+                 __LINE__, __FILE__);
   }
 
   if (fb(&(scalpel_state.num_specs), sizeof(scalpel_state.num_specs), 1, fp) != 1) {
@@ -1977,6 +2001,17 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
     handle_error(SCALPEL_ERROR_CHECKPOINT, NULL, __LINE__, __FILE__);
   }
 
+  if (mode == DESERIALIZE && (scalpel_state.gallop_factor > SCALPEL_MAX_GALLOP_FACTOR
+      || scalpel_state.gallop_limit > SCALPEL_MAX_GALLOP_LIMIT
+      || (scalpel_state.gallop_factor
+          && (scalpel_state.gallop_factor & (scalpel_state.gallop_factor - 1)))
+      || (scalpel_state.gallop_limit
+          && (scalpel_state.gallop_limit & (scalpel_state.gallop_limit - 1)))
+      || scalpel_state.gallop_limit < scalpel_state.gallop_factor)) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT_IMAGE, "Checkpoint gallop settings are outside supported limits",
+                 __LINE__, __FILE__);
+  }
+
   if (fb(&(scalpel_state.current_priority), sizeof(scalpel_state.current_priority), 1, fp) != 1) {
     perror("scalpel_state current_priority");
     // fatal
@@ -1993,6 +2028,15 @@ static void scalpel_state_serialization(StateSerialization mode, char *filename)
     perror("scalpel_state contiguous_recovery_complete");
     // fatal
     handle_error(SCALPEL_ERROR_CHECKPOINT, NULL, __LINE__, __FILE__);
+  }
+
+  if (fb(&scalpel_state.mode_unaligned, sizeof(scalpel_state.mode_unaligned), 1, fp) != 1
+      || fb(&scalpel_state.unaligned_complete, sizeof(scalpel_state.unaligned_complete), 1, fp) != 1
+      || fb(&scalpel_state.unaligned_type, sizeof(scalpel_state.unaligned_type), 1, fp) != 1
+      || fb(&scalpel_state.unaligned_after, sizeof(scalpel_state.unaligned_after), 1, fp) != 1
+      || fb(&scalpel_state.unaligned_files, sizeof(scalpel_state.unaligned_files), 1, fp) != 1
+      || scalpel_state.unaligned_type > scalpel_state.num_specs) {
+    handle_error(SCALPEL_ERROR_CHECKPOINT, "Unaligned recovery state", __LINE__, __FILE__);
   }
 
   if (fb(&(scalpel_state.F1_initiated), sizeof(scalpel_state.F1_initiated), 1, fp) != 1) {
@@ -6138,10 +6182,14 @@ static void prune_header_footer_database(void) {
     // any headers that are covered or in a block of the incorrect type are pruned
     k = 0;
     for (i = 0; i < currentfilespec->offsets.numheaders; i++) {
+      bool unaligned = currentfilespec->offsets.headers[i] % scalpel_state.blocksize != 0;
+      bool extra = unaligned && scalpel_state.mode_unaligned
+                   && !scalpel_state.unaligned_complete && currentfilespec->FILEVALIDATOR;
       if (currentfilespec->offsets.headers[i] >= filesize
-          || filemirror_actual_location_covered(scalpel_state.filemirror, currentfilespec->offsets.headers[i])
-          || ! filemirror_get_blocktype(scalpel_state.filemirror, currentfilespec->offsets.headers[i] / scalpel_state.blocksize,
-                                        needlenum)) {
+          || (unaligned && !extra)
+          || (!extra && (filemirror_actual_location_covered(scalpel_state.filemirror, currentfilespec->offsets.headers[i])
+              || !filemirror_get_blocktype(scalpel_state.filemirror,
+                           currentfilespec->offsets.headers[i] / scalpel_state.blocksize, needlenum)))) {
         continue;
       }
 
@@ -6366,6 +6414,17 @@ static FilePublicationReservation reserve_typed_output(
 void write_candidate(CarveInfo **candidatep, bool preserve) {
 
   CarveInfo *candidate = *candidatep;
+  // Candidate hooks may preserve shorter/partial interpretations. The -E pass
+  // publishes only its final complete byte range, never those side outputs.
+  if (blockvector_is_byte_view(candidate->b)) {
+    if (!preserve) {
+      handle_error(SCALPEL_GENERAL_ABORT, "A validation hook consumed a transient candidate", __LINE__, __FILE__);
+    }
+    return;
+  }
+  if (candidate->flavor == UNALIGNED) {
+    handle_error(SCALPEL_GENERAL_ABORT, "Byte ranges must use the unaligned publisher", __LINE__, __FILE__);
+  }
   char file_pathname[PATH_MAX];
   char file_staging_pathname[PATH_MAX];
   char blockvector_pathname[PATH_MAX];
@@ -8346,7 +8405,8 @@ static void record_pattern_match(uint32_t needleidx, uint64_t position, size_t m
   }
 
   // apply block-aligned filter for headers
-  if (is_header && (position % scalpel_state.blocksize != 0)) {
+  if (is_header && position % scalpel_state.blocksize != 0
+      && !(scalpel_state.mode_unaligned && spec->FILEVALIDATOR)) {
     return;
   }
 
@@ -8700,6 +8760,8 @@ static void search_for_headers_footers(void) {
 }
 
 
+#include "unaligned_recovery.h"
+
 // top level file carving function, which supports prioritization and handles both fragmented and
 // unfragmented file recovery. Checkpoint-and-exit is honored cooperatively in all phases. Restartable
 // checkpoint data is written only after a valid recovery boundary exists.
@@ -8798,7 +8860,7 @@ void carve_files(void) {
 
   if (scalpel_state.restore_from_checkpoint) {
     reconcile_partial_artifacts_on_restore();
-    if (scalpel_state.contiguous_recovery_complete) {
+    if (scalpel_state.contiguous_recovery_complete || scalpel_state.mode_unaligned) {
       atomic_store_explicit(&RESTARTABLE_CHECKPOINT_AVAILABLE, true,
                             memory_order_release);
     }
@@ -8888,6 +8950,14 @@ void carve_files(void) {
   ///////////////////////////////////////////////////////////////////
   // ** both checkpoint and non-checkpoint starts coalesce here ** //
   ///////////////////////////////////////////////////////////////////
+
+  if (scalpel_state.mode_unaligned && !scalpel_state.unaligned_complete) {
+    recover_unaligned_files();
+    if (atomic_load_explicit(&TAKE_CHECKPOINT_AND_EXIT, memory_order_acquire)) {
+      goto done;
+    }
+    prune_header_footer_database();
+  }
 
   if (! scalpel_state.prioritize_types) {
     // all file types treated equally
@@ -9473,6 +9543,11 @@ static void carve_fragmented_files(FILE_DEFRAG_PRIORITY priority) {
   bool swap_blockmaps;
   bool inprogress_updated;
   uint64_t num_initial_checkpoints = 0;
+  struct timespec phase_start;
+  // One invocation's allowance spans all priority levels, but not startup/initial carving.
+  static double fragmented_elapsed = 0;
+
+  clock_gettime(CLOCK_MONOTONIC, &phase_start);
 
   if (scalpel_state.memory_profiling) {
     memory_footprint("start frag reassembly");
@@ -9732,8 +9807,7 @@ static void carve_fragmented_files(FILE_DEFRAG_PRIORITY priority) {
 	// only "use up" one initial checkpoint if it occurred for reasons other than validated
 	// files hitting the cap
 	if (num_initial_checkpoints > 0 &&
-	    (atomic_load_explicit(&scalpel_state.validated_files, memory_order_acquire) -
-	     validated >= scalpel_state.validation_cp_threshold)) {
+	    validated_since_checkpoint < scalpel_state.validation_cp_threshold) {
 	  num_initial_checkpoints--;
 	}
 
@@ -9745,9 +9819,11 @@ static void carve_fragmented_files(FILE_DEFRAG_PRIORITY priority) {
         atomic_store_explicit(&TAKE_RECOVERY_CHECKPOINT, true, memory_order_release);
       }
 
-      // these checkpoints are triggered by exceeding total execution time or the gap between
+      // these checkpoints are triggered by exceeding fragmented-phase time or the gap between
       // validated files, so upgrade to checkpoint and exit and output additional info
-      if (total_wait / 1e9 > scalpel_state.exit_after_secs) {
+      double fragmented_seconds = fragmented_elapsed + (endtime.tv_sec - phase_start.tv_sec)
+                                  + (endtime.tv_nsec - phase_start.tv_nsec) / 1e9;
+      if (fragmented_seconds > scalpel_state.exit_after_secs) {
         frame_message("REASSEMBLY TIME EXCEEDED SPECIFIED LIMIT, WILL CHECKPOINT AND EXIT");
         atomic_store_explicit(&TAKE_CHECKPOINT_AND_EXIT, true, memory_order_release);
       }
@@ -10070,6 +10146,10 @@ static void carve_fragmented_files(FILE_DEFRAG_PRIORITY priority) {
   }
 
   checkpoint_close_progress_request_gate();
+
+  clock_gettime(CLOCK_MONOTONIC, &endtime);
+  fragmented_elapsed += (endtime.tv_sec - phase_start.tv_sec)
+                        + (endtime.tv_nsec - phase_start.tv_nsec) / 1e9;
 
   // time to exit?
   if (atomic_load_explicit(&TAKE_CHECKPOINT_AND_EXIT, memory_order_acquire)) {
@@ -10461,6 +10541,7 @@ void carve_free_state(void *carvehashkey) {
 // written back via block_put_state().
 void *block_get_state(void *blockhashkey) {
 
+  filemirror_note_block_evidence();
   uint32_t needleidx = 0;
 
   if (block_hash_key_valid(blockhashkey)) {
@@ -10476,6 +10557,7 @@ void *block_get_state(void *blockhashkey) {
 // return whether global state exists for a block hash key without cloning it.
 bool block_state_exists(void *blockhashkey) {
 
+  filemirror_note_block_evidence();
   uint32_t needleidx = 0;
 
   if (block_hash_key_valid(blockhashkey)) {
