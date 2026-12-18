@@ -406,6 +406,7 @@
 #include "heic.h"
 #endif
 #include "abc.h"
+#include "evtx.h"
 #include "csv.h"
 #include "elf.h"
 #include "exe.h"
@@ -565,6 +566,81 @@ SearchSpec INITIAL_SEARCH_SPECS[] = {
       .BLOCKVALIDATOR = abc_block_validate_alt,
       .FILEVALIDATOR = abc_file_validate_alt,
       .PRIORITY = PRIORITY_HIGHEST
+    },
+
+    //
+    // Windows Event Log EVTX - complete container
+    //
+    {
+      .FILETYPE = "evtx",
+      .MASTER = false,
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE,
+      .MAXIMUMSIZE = EVTX_FILE_MAX_SIZE,
+      .HEADER = "/\x45\x6c\x66\x46\x69\x6c\x65\\x{00}/",
+      .HEADERFUNC = NULL,
+      .FOOTER = {0},
+      .FOOTERFUNC = NULL,
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .BLOCKVALIDATOR = evtx_block_validate,
+      .BLOCKVALIDATIONSCOPE = BLOCK_VALIDATION_REASSEMBLY_ONLY,
+      .FILEVALIDATOR = evtx_file_validate,
+      .SERIALIZEBLOCKSTATEFUNC = evtx_serialize_block_state,
+      .CLONEBLOCKSTATEFUNC = evtx_clone_block_state,
+      .FREEBLOCKSTATEFUNC = evtx_free_block_state,
+      .SIZEOFBLOCKSTATEFUNC = evtx_sizeof_block_state,
+      .PRINTBLOCKSTATEFUNC = evtx_print_block_state,
+      .REASSEMBLYFUNC = evtx_reassembly,
+      .PRIORITY = PRIORITY_HIGHEST,
+      .NO_DEFRAG = false
+    },
+
+    // Recover a standalone chunk even if the file header is missing. Use generic LR.
+    {
+      .FILETYPE = "evtxchunk",
+      .MASTER = false,
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = EVTX_CHUNK_SIZE,
+      .MAXIMUMSIZE = EVTX_CHUNK_SIZE,
+      .HEADER = "/\x45\x6c\x66\x43\x68\x6e\x6b\\x{00}/",
+      .HEADERFUNC = NULL,
+      .FOOTER = {0},
+      .FOOTERFUNC = NULL,
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .BLOCKVALIDATOR = evtx_block_validate,
+      .BLOCKVALIDATIONSCOPE = BLOCK_VALIDATION_REASSEMBLY_ONLY,
+      .FILEVALIDATOR = evtx_chunk_file_validate,
+      .SERIALIZEBLOCKSTATEFUNC = evtx_serialize_block_state,
+      .CLONEBLOCKSTATEFUNC = evtx_clone_block_state,
+      .FREEBLOCKSTATEFUNC = evtx_free_block_state,
+      .SIZEOFBLOCKSTATEFUNC = evtx_sizeof_block_state,
+      .PRINTBLOCKSTATEFUNC = evtx_print_block_state,
+      .PRIORITY = PRIORITY_HIGHEST,
+      .NO_DEFRAG = false
+    },
+
+    // Recover raw event records without resolving BinXML templates.
+    {
+      .FILETYPE = "evtxrec",
+      .MASTER = false,
+      .CASESENSITIVE = true,
+      .MINIMUMSIZE = EVTX_RECORD_MIN_SIZE,
+      .MAXIMUMSIZE = EVTX_RECORD_MAX_SIZE,
+      .HEADER = "/\\x{2a}\\x{2a}\\x{00}\\x{00}/",
+      .HEADERFUNC = NULL,
+      .FOOTER = {0},
+      .FOOTERFUNC = NULL,
+      .SEARCHTYPE = SEARCHTYPE_FORWARD,
+      .BLOCKVALIDATOR = evtx_block_validate,
+      .BLOCKVALIDATIONSCOPE = BLOCK_VALIDATION_REASSEMBLY_ONLY,
+      .FILEVALIDATOR = evtx_record_file_validate,
+      .SERIALIZEBLOCKSTATEFUNC = evtx_serialize_block_state,
+      .CLONEBLOCKSTATEFUNC = evtx_clone_block_state,
+      .FREEBLOCKSTATEFUNC = evtx_free_block_state,
+      .SIZEOFBLOCKSTATEFUNC = evtx_sizeof_block_state,
+      .PRINTBLOCKSTATEFUNC = evtx_print_block_state,
+      .PRIORITY = PRIORITY_HIGHEST,
+      .NO_DEFRAG = false
     },
 
     // ELF format executables
