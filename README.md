@@ -181,6 +181,47 @@ and its progress; do not repeat the option with `-R`.
 This update changes the checkpoint format. Complete older checkpointed runs
 with their original executable rather than restoring them with the new build.
 
+# Carving Windows event logs (EVTX)
+
+If a Windows event log has been cleared, the file you recover may only contain events written after the clear. Older chunks can still be present in the disk image. How much survives depends on which bytes have been overwritten.
+
+Choose the recovery type based on what you want to examine.
+
+| Type | When to use it |
+| --- | --- |
+| `evtx` | You have a file header and want to reconstruct the log. |
+| `evtxchunk` | The original file header is missing or you want to examine individual 64 KiB chunks. |
+| `evtxrec` | A chunk is damaged and you want to look for individual raw event records. |
+
+## Example
+
+For an image carved at 4096 bytes per block, run each type separately. The example assumes a CPU build and an existing blockmap for the image. Start each pass with a fresh copy of the same blockmap so earlier passes do not affect which blocks are available.
+
+```sh
+cp disk.img.blockmap file.map
+cp disk.img.blockmap chunk.map
+cp disk.img.blockmap record.map
+
+./scalpel3 -Y cpu -q 4096 -z evtx      -b -o out-file   disk.img file.map
+./scalpel3 -Y cpu -q 4096 -z evtxchunk -b -o out-chunk  disk.img chunk.map
+./scalpel3 -Y cpu -q 4096 -z evtxrec   -b -o out-record disk.img record.map
+```
+
+Add `-c` for a contiguous-only pass. Leave it out when testing fragmented recovery.
+
+## Why the record offset matters
+
+Suppose the first chunk starts at byte 4096. Its 512-byte header puts the first event record at byte 4608. A scan restricted to 4096-byte block boundaries will miss that record as an independent candidate, even if the entire chunk is intact.
+
+Scalpel3’s `-E` option also checks for complete, physically contiguous objects starting inside a block. Its use with `evtxrec` still needs end-to-end verification. To identify a record in chunk slack, compare its source range with the chunk’s declared free-space offset and end. An unaligned offset alone tells you nothing about whether the record was active.
+
+## Interpreting the output
+
+- The same event can appear in a recovered file, a chunk and a standalone record. Compare source offsets before counting events.
+- A standalone record may need templates from its original chunk to render as XML. Record IDs can repeat across channels.
+- Use `-w` to retain promising candidates for inspection. Keep these separate from validated results.
+- The file validator accepts EVTX versions 3.1 and 3.2 and limits containers to 1 GiB. Assembly considers up to 1,048,576 chunk anchors. A checkpoint request may be delayed during custom assembly.
+
 # Testing
 
 To test your installation, navigate to the src directory and then issue this command:
